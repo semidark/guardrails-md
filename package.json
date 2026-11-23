@@ -8,6 +8,7 @@
     "./opencode": "./adapters/opencode.ts",
     "./server": "./adapters/opencode.ts",
     "./tui": "./adapters/opencode-tui.ts",
+    "./gui-experimental": "./adapters/opencode-gui.cjs",
     "./rpc": "./adapters/opencode-rpc.ts",
     "./pi": "./adapters/pi.ts"
   },
@@ -18,6 +19,7 @@
     "adapters/opencode.ts",
     "adapters/opencode-rpc.ts",
     "adapters/opencode-tui.ts",
+    "adapters/opencode-gui.cjs",
     "adapters/pi.ts",
     ".claude-plugin/plugin.json",
     "hooks/hooks.json",

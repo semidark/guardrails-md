@@ -246,6 +246,9 @@ refuse:
 - The prompt footer always carries a clickable status icon: green `⛨ gate on`
   while judging runs, warning `⚠ gate off` while paused. Clicking it toggles
   the gate just like `/guardrails`.
+- In OpenCode Desktop, the plugin also registers in the `session.header` slot
+  with a matching clickable toggle (`adapters/opencode-gui.cjs`), live status
+  color, and confirmation before disabling.
 - The switch lives in memory and resets to enabled when opencode restarts.
 - Protected files (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.) stay
   strictly protected even while the gate is off.
