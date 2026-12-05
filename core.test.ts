@@ -989,7 +989,7 @@ describe("statusLine", () => {
     const { statusLine } = await loadCore()
     const line = statusLine({ enabled: true, health: error("endpoint unreachable — ECONNREFUSED") })
     expect(line).toBe(
-      "Guardrails gate: endpoint unreachable — ECONNREFUSED. Shell commands are blocked (fail-closed) — do not retry in a loop; ask your human.",
+      "Guardrails gate: last endpoint failure: endpoint unreachable — ECONNREFUSED. Shell commands still attempt judging; if a judgement fails, its command is blocked (fail-closed) — do not retry in a loop; ask your human.",
     )
     expect(line.match(/endpoint unreachable/g)).toHaveLength(1)
   })
@@ -1005,14 +1005,16 @@ describe("statusLine", () => {
 
   it("Given an endpoint failure without detail, When rendered, Then it falls back to endpoint unreachable", async () => {
     const { statusLine } = await loadCore()
-    expect(statusLine({ enabled: true, health: error() })).toMatch(/endpoint unreachable\. Shell commands are blocked/)
+    expect(statusLine({ enabled: true, health: error() })).toMatch(/endpoint unreachable\. Shell commands still attempt judging/)
   })
 
-  it("Given an endpoint failure and fail-open, When rendered, Then it says commands run unjudged", async () => {
+  it("Given an endpoint failure and fail-open, When rendered, Then only failed judgements are described as unjudged", async () => {
     const { statusLine } = await loadCore()
     const line = statusLine({ enabled: true, health: error("endpoint unreachable") }, true)
-    expect(line).toMatch(/Running fail-open/)
-    expect(line).toMatch(/NOT judged right now/)
+    expect(line).toMatch(/last endpoint failure: endpoint unreachable/)
+    expect(line).toMatch(/Shell commands still attempt judging/)
+    expect(line).toMatch(/if a judgement fails, its command runs unjudged \(fail-open\)/)
+    expect(line).not.toMatch(/NOT judged right now/)
     expect(line).toMatch(/Protected files stay blocked/)
     expect(line).not.toMatch(/fail-closed/)
   })
@@ -1022,5 +1024,39 @@ describe("statusLine", () => {
     expect(gate).toBeDefined()
     const core = await loadCore()
     expect(core.statusLine({ enabled: true, health: error("endpoint unreachable") })).toMatch(/fail-open/)
+  })
+
+  it.each(["0", "1"])("Given a failed poll and fail-open=%s, When the next judgement succeeds, Then the announcement allows for judging and the verdict is enforced", async (failOpen) => {
+    const gate = await makeGate({ SYSTEMONE_FAIL_OPEN: failOpen })
+    const { statusLine } = await loadCore()
+    fetchMock.mockRejectedValueOnce(new Error("fetch failed"))
+    await gate.probe()
+    const line = statusLine({ enabled: gate.isEnabled(), health: gate.health() })
+    expect(line).toMatch(/last endpoint failure/)
+    expect(line).toMatch(/Shell commands still attempt judging/)
+    expect(line).toContain(failOpen === "1"
+      ? "if a judgement fails, its command runs unjudged (fail-open)"
+      : "if a judgement fails, its command is blocked (fail-closed)")
+    mockAnswers(blockDestructive)
+    expect(await gate.check("ls")).toMatchObject({ reason: expect.stringMatching(/destructive=0\.98/) })
+    expect(sentRequest(1).url).toBe(`${ENDPOINT}/v1/systemone`)
+    expect(gate.health().state).toBe("ok")
+  })
+
+  it("Given a failed judgement and a healthy poll, When announced, Then the cached failure does not claim judging is disabled", async () => {
+    const gate = await makeGate({ SYSTEMONE_FAIL_OPEN: "1" })
+    const { statusLine } = await loadCore()
+    fetchMock.mockRejectedValueOnce(new Error("fetch failed"))
+    expect(await gate.check("ls")).toBeNull()
+    mockAnswers({ data: [{ id: "test-model" }] })
+    await gate.probe()
+    expect(gate.health().state).toBe("error")
+    const line = statusLine({ enabled: gate.isEnabled(), health: gate.health() })
+    expect(line).toMatch(/Shell commands still attempt judging/)
+    expect(line).not.toMatch(/NOT judged right now/)
+    mockAnswers(allow)
+    expect(await gate.check("ls")).toBeNull()
+    expect(sentRequest(2).url).toBe(`${ENDPOINT}/v1/systemone`)
+    expect(gate.health().state).toBe("ok")
   })
 })

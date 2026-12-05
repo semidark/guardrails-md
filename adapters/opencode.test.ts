@@ -595,11 +595,11 @@ describe("opencode 2 adapter: agent announcement", () => {
     expect(put).toHaveBeenCalledWith({
       sessionID: "s1",
       key: GATE_KEY,
-      value: expect.stringMatching(/blocked \(fail-closed\)/),
+      value: expect.stringMatching(/still attempt judging; if a judgement fails, its command is blocked \(fail-closed\)/),
     })
   })
 
-  it("Given fail-open is set, When the endpoint dies during a command, Then the line says commands run unjudged", async () => {
+  it("Given fail-open is set, When the endpoint dies during a command, Then the line describes unjudged commands only on judgement failure", async () => {
     vi.stubEnv("SYSTEMONE_FAIL_OPEN", "1")
     const { tool, put } = await setupV2WithAnnounce()
     fetchMock.mockRejectedValue(new Error("fetch failed"))
@@ -607,7 +607,7 @@ describe("opencode 2 adapter: agent announcement", () => {
     expect(put).toHaveBeenCalledWith({
       sessionID: "s1",
       key: GATE_KEY,
-      value: expect.stringMatching(/fail-open[\s\S]*NOT judged/),
+      value: expect.stringMatching(/still attempt judging; if a judgement fails, its command runs unjudged \(fail-open\)/),
     })
   })
 
@@ -622,6 +622,97 @@ describe("opencode 2 adapter: agent announcement", () => {
     await tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })
     expect(sentRequest(0).url).toBe(`${ENDPOINT}/v1/systemone`)
     expect(put).toHaveBeenCalledTimes(1) // nothing new to announce
+  })
+
+  it.each([
+    { label: "read", toolName: "read", input: { path: "README.md" }, refusal: undefined },
+    { label: "allowed shell command", toolName: "shell", input: { command: "ls" }, refusal: undefined },
+    { label: "model refusal", toolName: "shell", input: { command: "ls" }, refusal: /destructive=0\.98/ },
+    { label: "protected-file refusal", toolName: "write", input: { path: "GUARDRAILS.md" }, refusal: /protected file/ },
+  ])("Given a put that never settles, When a prompt and $label run, Then both hooks finish within their announcement wait", async ({ toolName, input, refusal }) => {
+    vi.useFakeTimers()
+    try {
+      const { prompt, tool, put } = await setupV2WithAnnounce()
+      put.mockImplementationOnce(() => new Promise<void>(() => {}))
+      let promptDone = false
+      const firstPrompt = prompt({ sessionID: "s1" }).then(() => { promptDone = true })
+      await vi.advanceTimersByTimeAsync(249)
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(promptDone).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      await firstPrompt
+      expect(promptDone).toBe(true)
+
+      if (toolName === "shell" && refusal) mockAnswers(blockDestructive)
+      const call = tool({ tool: toolName, input, sessionID: "s1" })
+      const result = refusal
+        ? expect(call).rejects.toThrow(refusal)
+        : expect(call).resolves.toBeUndefined()
+      await vi.advanceTimersByTimeAsync(250)
+      await result
+      expect(put).toHaveBeenCalledTimes(1) // no overlapping write or growing chain
+      expect(fetchMock).toHaveBeenCalledTimes(toolName === "shell" ? 1 : 0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("Given a hung first announcement on a blocked command, When the wait expires, Then the original refusal propagates", async () => {
+    vi.useFakeTimers()
+    try {
+      const { tool, put } = await setupV2WithAnnounce()
+      put.mockImplementationOnce(() => new Promise<void>(() => {}))
+      fetchMock.mockRejectedValue(new Error("fetch failed"))
+      const result = expect(tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })).rejects.toThrow(/endpoint unreachable/)
+      await vi.advanceTimersByTimeAsync(250)
+      await result
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(["resolve", "reject"])("Given a timed-out put that later %ss, When status changes repeatedly, Then writes stay serialized and coalesce to the latest line", async (settlement) => {
+    vi.useFakeTimers()
+    try {
+      const { prompt, handlers, put } = await setupV2WithAnnounce()
+      let releaseFirst: () => void
+      const landed: string[] = []
+      put.mockImplementation(async ({ value }: { value: string }) => { landed.push(value) })
+      put.mockImplementationOnce(({ value }: { value: string }) => new Promise<void>((resolve, reject) => {
+        releaseFirst = () => {
+          if (settlement === "reject") reject(new Error("late failure"))
+          else {
+            landed.push(value)
+            resolve()
+          }
+        }
+      }))
+      const firstPrompt = prompt({ sessionID: "s1" })
+      await vi.advanceTimersByTimeAsync(250)
+      await firstPrompt
+      await handlers.setEnabled({ enabled: false })
+      await handlers.setEnabled({ enabled: true })
+      await handlers.setEnabled({ enabled: false })
+      const repeatedPrompts = Promise.all(Array.from({ length: 20 }, () => prompt({ sessionID: "s1" })))
+      await vi.advanceTimersByTimeAsync(250)
+      await repeatedPrompts
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(landed).toEqual([])
+
+      releaseFirst!()
+      await prompt({ sessionID: "s1" })
+      expect(put).toHaveBeenCalledTimes(2)
+      expect(put).toHaveBeenLastCalledWith({ sessionID: "s1", key: GATE_KEY, value: expect.stringMatching(/PAUSED/) })
+      expect(landed.at(-1)).toMatch(/PAUSED/)
+      if (settlement === "resolve") expect(landed[0]).toMatch(/judging every shell command/)
+      expect(landed).toHaveLength(settlement === "resolve" ? 2 : 1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("Given a slow put, When the status changes before it lands, Then the newer line is written after it, never before", async () => {

@@ -306,7 +306,10 @@ export function failOpenEnabled(): boolean {
  * is worse than none: SYSTEMONE_GATE=off first (nothing is enforced, not even
  * protected paths), then the human's pause (commands run unjudged even while
  * the endpoint is down or unconfigured — judgeCommand returns before either
- * check), then configuration, then endpoint state. health.detail is
+ * check), then configuration, then endpoint state. An endpoint error records
+ * a failed poll or judgement, not an enforcement mode: subsequent commands
+ * still attempt judging, and fail-open/closed applies only if that attempt
+ * fails. health.detail is
  * interpolated verbatim — it already names the failure ("endpoint unreachable
  * — …", "authentication failed …") — and never contains a command or a key.
  */
@@ -327,8 +330,8 @@ export function statusLine(
   if (health.state === "error") {
     const detail = health.detail ?? "endpoint unreachable"
     return failOpen
-      ? `Guardrails gate: ${detail}. Running fail-open — shell commands are NOT judged right now. Protected files stay blocked.`
-      : `Guardrails gate: ${detail}. Shell commands are blocked (fail-closed) — do not retry in a loop; ask your human.`
+      ? `Guardrails gate: last endpoint failure: ${detail}. Shell commands still attempt judging; if a judgement fails, its command runs unjudged (fail-open). Protected files stay blocked.`
+      : `Guardrails gate: last endpoint failure: ${detail}. Shell commands still attempt judging; if a judgement fails, its command is blocked (fail-closed) — do not retry in a loop; ask your human.`
   }
   return "Guardrails gate: judging every shell command. A refusal from the gate arrives as a tool error."
 }

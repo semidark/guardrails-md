@@ -302,15 +302,22 @@ healthy included — and states what actually happens to commands:
 | Judging, endpoint ok | every shell command is judged; refusals arrive as tool errors |
 | You paused the gate | commands are **not** judged — do not assume one was reviewed; protected files stay blocked |
 | `SYSTEMONE_GATE=off` | nothing is enforced for this process, protected files included |
-| Endpoint down (default) | commands are blocked fail-closed — do not retry in a loop |
-| Endpoint down + `SYSTEMONE_FAIL_OPEN=1` | commands run **unjudged** while the endpoint is down |
+| Last endpoint check or judgement failed (default) | commands still attempt judging; a failed judgement blocks its command (fail-closed) — do not retry in a loop |
+| Last endpoint check or judgement failed + `SYSTEMONE_FAIL_OPEN=1` | commands still attempt judging; a failed judgement lets its command run **unjudged** (fail-open) |
 | `SYSTEMONE_*` incomplete | every command is blocked (fail-closed) |
 
 The wording follows what the gate actually enforces: a pause while the endpoint
-is down says "not judged", not "blocked". The line never contains a command or
-a key. `SYSTEMONE_ANNOUNCE=0` stops further writes; entries already attached
-to old sessions stay with them. A failed write never changes what the gate
-does to a command — it is retried at the next prompt or tool call.
+is down says "not judged", not "blocked". Cached endpoint health describes a
+past failure, not whether the next command will be judged. Commands still
+attempt judging, and a successful judgement clears the error.
+
+The line never contains a command or a key. `SYSTEMONE_ANNOUNCE=0` stops further
+writes; entries already attached to old sessions stay with them. A rejected
+write is retried at the next prompt or tool call. Hooks wait at most 250 ms for
+an announcement, so a hung write cannot indefinitely delay a prompt or tool
+result. Writes remain serialized after that wait expires: further syncs
+coalesce into the latest status once the pending write settles. If it never
+settles, that session's announcement can remain stale; gating is unaffected.
 
 ## Git pre-commit hook
 

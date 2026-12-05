@@ -161,14 +161,17 @@ export default {
     const entry = session?.instructions?.entry
     const canAnnounce = announceEnabled() && typeof entry?.put === "function" && typeof session?.hook === "function"
     const ANNOUNCE_KEY = "guardrails-gate"
+    const ANNOUNCE_WAIT_MS = 250
     const SEEN_MAX = 32
     // sessionID → last line written, most-recently-used last. Bounded: the
     // gate is per location and a long-lived server sees many sessions, and
     // fan-out only needs the sessions that are plausibly still open.
     const seen = new Map<string, string>()
-    // One write chain per session: a slow failing put must not land on the
-    // server after a newer one, and must not delete a newer cache entry.
-    const inFlight = new Map<string, Promise<void>>()
+    // One worker per session. Syncs during a write request one follow-up with
+    // the latest state, rather than growing a queue behind a hung put. The
+    // worker stays registered until the actual write settles, even when a
+    // caller stops waiting: a late put must never overwrite a newer line.
+    const inFlight = new Map<string, { run: Promise<void>; dirty: boolean }>()
 
     function touch(sessionID: string, line: string): void {
       seen.delete(sessionID)
@@ -195,12 +198,43 @@ export default {
 
     function sync(sessionID: string | undefined): Promise<void> {
       if (!canAnnounce || !sessionID) return Promise.resolve()
-      const prev = inFlight.get(sessionID) ?? Promise.resolve()
-      const run = prev.then(() => writeLine(sessionID)).catch(() => {})
-      inFlight.set(sessionID, run)
-      return run.finally(() => {
-        if (inFlight.get(sessionID) === run) inFlight.delete(sessionID)
-      })
+      const current = inFlight.get(sessionID)
+      if (current) {
+        current.dirty = true
+        return current.run
+      }
+      const work = { run: Promise.resolve(), dirty: true }
+      work.run = Promise.resolve().then(async () => {
+        try {
+          while (work.dirty) {
+            work.dirty = false
+            await writeLine(sessionID)
+          }
+        } finally {
+          inFlight.delete(sessionID)
+        }
+      }).catch(() => {})
+      inFlight.set(sessionID, work)
+      return work.run
+    }
+
+    // Bound the caller's wait, not the write's lifetime. The entry API has no
+    // cancellation contract; abandoning serialization after a timeout would
+    // let an older write land after a newer one. A hung notification may leave
+    // its session's status stale, but must not strand a prompt or tool result.
+    async function waitForSync(sessionID: string | undefined): Promise<void> {
+      if (!canAnnounce || !sessionID) return
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([
+          sync(sessionID),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, ANNOUNCE_WAIT_MS)
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
     }
 
     async function publish(): Promise<GateState> {
@@ -219,8 +253,8 @@ export default {
         }
         // Tell every session we have seen about the transition, fire and
         // forget: a notification must never delay a block propagating. The
-        // session whose command caused the transition is already up to date
-        // (its sync ran first) and skips the write.
+        // session whose command caused the transition normally skips the
+        // write; if its bounded wait expired, this coalesces behind that put.
         for (const sessionID of [...seen.keys()]) void sync(sessionID)
       }
       return current
@@ -233,19 +267,19 @@ export default {
       try {
         await guard(gate, event.tool, event.input as Args)
       } finally {
-        // This session first, awaited: it is the one that just learned news.
-        // It also records the sessionID for the fan-out above.
-        await sync((event as { sessionID?: string }).sessionID)
+        // This session first, with a bounded wait: it just learned news. It
+        // also records the sessionID for the fan-out above.
+        await waitForSync((event as { sessionID?: string }).sessionID)
         await publish()
       }
     })
 
     // A prompt is the earliest point of a new turn: a session that was open
     // across a transition (or whose earlier write failed) is corrected here,
-    // before the model sees the turn.
+    // before the model sees the turn, unless the best-effort wait expires.
     if (canAnnounce) {
       await session!.hook!("prompt", async (event) => {
-        await sync(event.sessionID)
+        await waitForSync(event.sessionID)
       })
     }
 
