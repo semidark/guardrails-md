@@ -31,9 +31,15 @@
  * The circumvention cooldown is opt-in (SYSTEMONE_COOLDOWN=1): off by
  * default, blocks carry no escalating wait.
  *
+ * A cheap liveness poll (GET /v1/models, no forward pass) watches the endpoint
+ * between commands so an outage is visible before a command pays a timeout for
+ * the news: SYSTEMONE_LIVENESS=0 turns it off, SYSTEMONE_LIVENESS_MS sets the
+ * interval (60 s, minimum 5 s).
+ *
  * Config: SYSTEMONE_BASE_URL, SYSTEMONE_API_KEY, SYSTEMONE_MODEL (all
  * required), SYSTEMONE_THRESHOLD (0.7), SYSTEMONE_FAIL_OPEN=1,
- * SYSTEMONE_GATE=off, SYSTEMONE_COOLDOWN=1, SYSTEMONE_LOG=1.
+ * SYSTEMONE_GATE=off, SYSTEMONE_COOLDOWN=1, SYSTEMONE_LOG=1,
+ * SYSTEMONE_LIVENESS=0, SYSTEMONE_LIVENESS_MS.
  */
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
@@ -245,6 +251,90 @@ export function endpointConfig(): EndpointConfig | null {
   }
 }
 
+// --- endpoint health --------------------------------------------------------
+// Two independent signals, because they disagree in a way that matters. The
+// liveness poll is cheap early warning and only proves the endpoint answers
+// HTTP; a judgement is ground truth. So a judgement error is cleared only by a
+// successful judgement, and a successful judgement clears the poll's opinion
+// too — but a healthy poll never clears a failed judgement.
+export type HealthState = "ok" | "error" | "unconfigured" | "disabled"
+
+export interface Health {
+  state: HealthState
+  /** Short text for the indicator's tooltip. Never contains a command or a key. */
+  detail?: string
+  /** Epoch ms of the transition into this state. */
+  at: number
+  /** Consecutive failures behind an error. */
+  failures?: number
+}
+
+const LIVENESS_TIMEOUT_MS = 3_000
+const LIVENESS_DEFAULT_MS = 60_000
+
+// On by default: an endpoint that dies overnight should be visible before the
+// next command pays a 10 s timeout to learn about it. SYSTEMONE_LIVENESS=0
+// opts out for operators who want no traffic outside real judgements.
+export function livenessEnabled(): boolean {
+  return !/^(0|false|no)$/i.test(process.env.SYSTEMONE_LIVENESS ?? "")
+}
+
+export function livenessIntervalMs(): number {
+  const raw = Number(process.env.SYSTEMONE_LIVENESS_MS)
+  return Number.isFinite(raw) && raw >= 5_000 ? raw : LIVENESS_DEFAULT_MS
+}
+
+function unreachableDetail(err: unknown): string {
+  const cause = (err as { cause?: { code?: string; message?: string } })?.cause
+  const why = cause?.code ?? cause?.message ?? (err as Error)?.message ?? String(err)
+  return `endpoint unreachable — ${String(why).slice(0, 80)}`
+}
+
+// A model list that does not name SYSTEMONE_MODEL means the judge is not
+// loaded, so every question would fail on a server that answers HTTP fine.
+// Only trusted when the body actually looks like a model list: a gateway
+// without this route answers 404 with anything, and silence is not evidence.
+async function unloadedModel(res: Response, model: string): Promise<string | null> {
+  if (res.status !== 200) return null
+  let body: unknown
+  try {
+    body = await res.json()
+  } catch {
+    return null
+  }
+  const data = (body as { data?: unknown } | null)?.data
+  if (!Array.isArray(data)) return null
+  const names = data
+    .map((item) => (item as { id?: unknown })?.id)
+    .filter((id): id is string => typeof id === "string")
+  if (names.length === 0 || names.includes(model)) return null
+  return `model ${JSON.stringify(model)} is not loaded at the endpoint`
+}
+
+/**
+ * Cheap liveness check: one GET /v1/models with the same bearer key, no
+ * forward pass, so it is cheap enough to repeat. It proves the endpoint
+ * answers HTTP, not that it can judge — a gateway that does not expose this
+ * route still answers (404), which counts as alive. Only a network failure, an
+ * auth rejection or a 5xx means the gate cannot work.
+ */
+export async function probeEndpoint(cfg: EndpointConfig): Promise<Health> {
+  const at = Date.now()
+  try {
+    const res = await fetch(`${cfg.baseURL}/v1/models`, {
+      headers: { Authorization: `Bearer ${cfg.apiKey}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(LIVENESS_TIMEOUT_MS),
+    })
+    if (res.status === 401) return { state: "error", detail: "authentication failed — check SYSTEMONE_API_KEY", at }
+    if (res.status >= 500) return { state: "error", detail: `endpoint unhealthy (${res.status})`, at }
+    const unloaded = await unloadedModel(res, cfg.model)
+    if (unloaded) return { state: "error", detail: unloaded, at }
+    return { state: "ok", at }
+  } catch (err) {
+    return { state: "error", detail: unreachableDetail(err), at }
+  }
+}
+
 // The noul question shape, inlined: the wire JSON without a package import.
 function noul(instructions: string) {
   return { type: "noul" as const, instructions }
@@ -407,6 +497,17 @@ function endpointReason(status: number | undefined): string {
   return "endpoint unreachable"
 }
 
+// The same classification for the indicator's tooltip. A timeout gets its own
+// wording: "endpoint unreachable" would send the operator to look for a dead
+// process when the model is just slow.
+function judgeFailureDetail(err: unknown): string {
+  const status = (err as { status?: number }).status
+  if (status !== undefined) return endpointReason(status)
+  const name = (err as { name?: string }).name
+  if (name === "TimeoutError" || name === "AbortError") return `no answer within ${TIMEOUT_MS / 1000} s`
+  return endpointReason(undefined)
+}
+
 // Two tiers. A named exception in GUARDRAILS.md overrides the POLICY
 // question (guardrails_violation) — that is how policy false positives are
 // fixed. It does NOT override destructive or credentials: those judge the
@@ -489,6 +590,14 @@ export function createGate(harness: Harness, directory: string) {
   // The human's runtime switch (opencode 2 TUI). In memory only: every new
   // gate starts enabled, so a restart or plugin reload turns judging back on.
   let enabled = true
+  const loadedAt = Date.now()
+  // Two independent error flags — see the note on Health.
+  let judgeError: { detail: string; failures: number } | null = null
+  let livenessError: { detail: string; failures: number } | null = null
+  // When the gate entered the current (state, detail) pair. A poll that fails
+  // the same way every minute must not reset the clock or look like a fresh
+  // incident, and must not look like a change to anyone listening.
+  let seen: { state: HealthState; detail?: string; at: number } = { state: "ok", at: loadedAt }
 
   function effectiveBlocks(now: number): number {
     if (blockCount === 0 || lastBlockAt === 0) return 0
@@ -511,6 +620,62 @@ export function createGate(harness: Harness, directory: string) {
         `next attempt in ~${formatWait(remainingMs)}. The wait doubles with every block; ` +
         `restarting ${harness.name} resets it.`,
     }
+  }
+
+  function noteJudgeFailure(detail: string): void {
+    judgeError = { detail, failures: (judgeError?.failures ?? 0) + 1 }
+  }
+
+  // A verdict that came back is the strongest evidence there is, so it clears
+  // the poll's opinion as well.
+  function noteJudgeSuccess(): void {
+    judgeError = null
+    livenessError = null
+  }
+
+  function noteLiveness(result: Health): void {
+    const wasDown = livenessError !== null
+    if (result.state === "error") {
+      livenessError = { detail: result.detail ?? "endpoint unreachable", failures: (livenessError?.failures ?? 0) + 1 }
+    } else {
+      livenessError = null
+    }
+    // One line per incident and one per recovery, not one per failed poll.
+    if (wasDown !== (livenessError !== null)) {
+      log(harness.logPath, {
+        ts: new Date().toISOString(),
+        decision: "liveness",
+        note: livenessError ? livenessError.detail : "endpoint reachable again",
+      })
+    }
+  }
+
+  function health(): Health {
+    let next: { state: HealthState; detail?: string; failures?: number }
+    if (process.env.SYSTEMONE_GATE === "off") {
+      next = { state: "disabled", detail: "SYSTEMONE_GATE=off — the gate is inactive for this process" }
+    } else {
+      const missing = missingConfig()
+      // A judgement failure outranks a poll failure: it is the real path.
+      const error = judgeError ?? livenessError
+      if (missing.length > 0) next = { state: "unconfigured", detail: `${missing.join(", ")} missing` }
+      else if (error) next = { state: "error", detail: error.detail, failures: error.failures }
+      else next = { state: "ok" }
+    }
+    if (next.state !== seen.state || next.detail !== seen.detail) {
+      seen = { state: next.state, detail: next.detail, at: Date.now() }
+    }
+    return { ...next, at: seen.at }
+  }
+
+  // One liveness poll, recorded. Returns the resulting health so callers can
+  // emit only on a transition.
+  async function probe(): Promise<Health> {
+    if (process.env.SYSTEMONE_GATE === "off") return health()
+    const cfg = endpointConfig()
+    if (!cfg) return health()
+    noteLiveness(await probeEndpoint(cfg))
+    return health()
   }
 
   async function check(command: string): Promise<Block | null> {
@@ -558,6 +723,7 @@ export function createGate(harness: Harness, directory: string) {
     } catch (err) {
       const decision = FAIL_OPEN ? "fail-open" : "fail-closed"
       log(harness.logPath, { ts: new Date().toISOString(), command, error: String(err), decision })
+      noteJudgeFailure(judgeFailureDetail(err))
       if (FAIL_OPEN) return null // explicit opt-out: availability over strictness
       return {
         reason:
@@ -568,6 +734,7 @@ export function createGate(harness: Harness, directory: string) {
       }
     }
 
+    noteJudgeSuccess()
     const outcome = decide(verdict, hasGuardrails)
     if (outcome.decision === "BLOCK" && COOLDOWN) registerBlock()
     log(harness.logPath, {
@@ -604,6 +771,8 @@ export function createGate(harness: Harness, directory: string) {
     check,
     checkPath,
     warnings,
+    health,
+    probe,
     isEnabled: () => enabled,
     setEnabled: (value: boolean) => {
       enabled = value

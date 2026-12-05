@@ -41,14 +41,16 @@ function createHost() {
     effect.run()
   }
 
-  const timers = new Set<() => void>()
+  const timers = new Set<() => any>()
   const statusCalls: Array<{ location: any; resolve: (v: any) => void; reject: (e: any) => void }> = []
+  const checkCalls: Array<{ resolve: (v: any) => void; reject: (e: any) => void }> = []
   const setEnabledCalls: Array<{ input: any; location: any; resolve: (v: any) => void; reject: (e: any) => void }> = []
   const listeners = new Set<(event: any) => void>()
 
   const rpc = {
     status: (_: any, { location }: any) =>
       new Promise((resolve, reject) => statusCalls.push({ location, resolve, reject })),
+    check: () => new Promise((resolve, reject) => checkCalls.push({ resolve, reject })),
     setEnabled: (input: any, { location }: any) =>
       new Promise((resolve, reject) => setEnabledCalls.push({ input, location, resolve, reject })),
     events: {
@@ -124,6 +126,7 @@ function createHost() {
     button,
     contribution,
     statusCalls,
+    checkCalls,
     setEnabledCalls,
     listeners,
     timers,
@@ -132,6 +135,11 @@ function createHost() {
     confirmMock,
     toastMock,
     flush,
+    runTimers: async () => {
+      // Not awaited: the poll waits on a status promise only the test resolves.
+      for (const timer of [...timers]) void timer()
+      await flush()
+    },
   }
 }
 
@@ -154,7 +162,7 @@ describe("Desktop GUI adapter (opencode-gui.cjs)", () => {
 
     expect(h.button.textContent).toBe("⛨ gate on")
     expect(h.button.disabled).toBe(false)
-    expect(h.button.title).toContain("ON")
+    expect(h.button.title).toContain("judged")
   })
 
   it("handles toggling off with confirmation and updates button state", async () => {
@@ -183,10 +191,11 @@ describe("Desktop GUI adapter (opencode-gui.cjs)", () => {
     await h.flush()
 
     expect(h.button.textContent).toBe("⚠ gate off")
-    expect(h.button.title).toContain("OFF")
+    expect(h.button.title).toContain("unjudged")
     expect(h.toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
-        variant: "warning",
+        // ToastOptions has no warning tone: default, success, error, loading.
+        variant: "default",
         description: expect.stringContaining("Off"),
       })
     )
@@ -251,5 +260,78 @@ describe("Desktop GUI adapter (opencode-gui.cjs)", () => {
     }
     await h.flush()
     expect(h.button.textContent).toBe("⚠ gate off")
+  })
+})
+
+describe("Desktop GUI endpoint health", () => {
+  const down = { state: "error", detail: "endpoint unreachable", at: Date.now() }
+
+  it("shows the endpoint as down", async () => {
+    const h = createHost()
+    h.statusCalls[0].resolve({ enabled: true, health: down })
+    await h.flush()
+    expect(h.button.textContent).toBe("⊘ gate error")
+    expect(h.button.style.color).toContain("error")
+    expect(h.button.title).toContain("endpoint unreachable")
+  })
+
+  it("shows a missing configuration as its own fault", async () => {
+    const h = createHost()
+    h.statusCalls[0].resolve({ enabled: true, health: { state: "unconfigured", detail: "SYSTEMONE_MODEL missing", at: 0 } })
+    await h.flush()
+    expect(h.button.textContent).toBe("⊘ gate: no config")
+    expect(h.button.style.color).toContain("error")
+  })
+
+  it("shows SYSTEMONE_GATE=off as off, not as an error", async () => {
+    const h = createHost()
+    h.statusCalls[0].resolve({ enabled: true, health: { state: "disabled", at: 0 } })
+    await h.flush()
+    expect(h.button.textContent).toBe("⚠ gate off")
+    expect(h.button.style.color).toContain("warning")
+  })
+
+  it("gives up on the server after three lost polls", async () => {
+    const h = createHost()
+    h.statusCalls[0].reject(new Error("connection refused"))
+    await h.flush()
+    expect(h.button.textContent).toBe("⛨ gate: ...")
+    await h.runTimers()
+    h.statusCalls[1].reject(new Error("connection refused"))
+    await h.flush()
+    await h.runTimers()
+    h.statusCalls[2].reject(new Error("connection refused"))
+    await h.flush()
+    expect(h.button.textContent).toBe("⊘ gate: no server")
+  })
+
+  it("re-checks instead of toggling when the endpoint is down", async () => {
+    const h = createHost()
+    h.statusCalls[0].resolve({ enabled: true, health: down })
+    await h.flush()
+
+    h.button.onclick()
+    await h.flush()
+
+    expect(h.checkCalls).toHaveLength(1)
+    expect(h.setEnabledCalls).toHaveLength(0)
+    expect(h.confirmMock).not.toHaveBeenCalled()
+
+    h.checkCalls[0].resolve({ enabled: true, health: { state: "ok", at: Date.now() } })
+    await h.flush()
+    expect(h.button.textContent).toBe("⛨ gate on")
+  })
+
+  it("mirrors health that arrives on a changed event", async () => {
+    const h = createHost()
+    h.statusCalls[0].resolve({ enabled: true })
+    await h.flush()
+    expect(h.button.textContent).toBe("⛨ gate on")
+
+    for (const l of h.listeners) {
+      l({ data: { enabled: true, health: down }, location: { directory: "/work/project" } })
+    }
+    await h.flush()
+    expect(h.button.textContent).toBe("⊘ gate error")
   })
 })

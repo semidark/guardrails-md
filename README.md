@@ -243,19 +243,51 @@ refuse:
 - Run `/guardrails` (or pick **Guardrails gate** from the `ctrl+p` palette) to
   toggle it. Turning it off asks for confirmation.
 - `/guardrails on` and `/guardrails off` set the state directly.
-- The prompt footer always carries a clickable status icon: green `⛨ gate on`
-  while judging runs, warning `⚠ gate off` while paused. Clicking it toggles
-  the gate just like `/guardrails`.
-- OpenCode Desktop shows the same switch as a clickable indicator in the session
-  header (`adapters/opencode-gui.cjs`), with the same confirmation before
-  disabling. The Desktop extension API is experimental, so check the indicator
-  after an OpenCode update.
+- The prompt footer always carries a clickable status icon (see the table
+  below). Clicking it toggles the gate just like `/guardrails`.
+- OpenCode Desktop shows the same indicator in the session header
+  (`adapters/opencode-gui.cjs`), with the same confirmation before disabling.
+  The Desktop extension API is experimental, so check the indicator after an
+  OpenCode update.
 - The switch lives in memory and resets to enabled when opencode restarts.
 - Protected files (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.) stay
   strictly protected even while the gate is off.
 - The gate blocks agent commands that attempt to reach the switch over the
   server's RPC endpoint: the switch belongs to the human at the TUI, not to
   the agent it constrains.
+
+### What the indicator says
+
+Three glyphs, three meanings: `⛨` is judging, `⚠` is a choice not to judge,
+`⊘` is that it cannot judge. The words say which `⊘` it is.
+
+| Indicator | Colour | Meaning |
+| --- | --- | --- |
+| `⛨ gate on` | green | Judging, and the endpoint answers |
+| `⚠ gate off` | amber | You paused judging, or `SYSTEMONE_GATE=off` (the tooltip says which) |
+| `⊘ gate error` | red | The endpoint cannot be reached — commands are blocked fail-closed |
+| `⊘ gate: no config` | red | `SYSTEMONE_*` is incomplete — everything is blocked |
+| `⊘ gate: no server` | muted | opencode itself stopped answering the gate's status calls |
+
+The tooltip carries the reason and how long it has been down. Clicking an
+`⊘ gate error` runs one liveness check immediately instead of toggling, so an
+endpoint that came back does not have to wait out the poll interval.
+
+The state comes from the server part, which is the only place that talks to the
+endpoint; the TUI and Desktop only mirror it. Two signals feed it:
+
+- **Judgements** are ground truth. The first failure flips the indicator to
+  error, the first verdict clears it.
+- **A liveness poll** (`GET /v1/models`, no forward pass, every 60 s) runs
+  between commands, so an endpoint that dies while nothing runs shows before a
+  command pays a 10 s timeout for the news. Any HTTP answer counts as alive — a
+  gateway that does not expose `/v1/models` still answers 404. A 401, a 5xx, a
+  model that is not loaded, and a network failure count as down. A healthy poll
+  never clears a failed judgement; a successful judgement clears a failed poll.
+
+`SYSTEMONE_LIVENESS=0` stops the poll; clicking the indicator still checks.
+Status changes are pushed to the UIs on transitions only, so an endpoint that
+stays down does not broadcast once a minute.
 
 ## Git pre-commit hook
 
@@ -454,6 +486,8 @@ sandboxes and human review still matter.
 | `SYSTEMONE_GATE` | – | Set to `off` to disable the gate |
 | `SYSTEMONE_COOLDOWN` | – | Set to `1` to enable the escalating circumvention cooldown (off by default) |
 | `SYSTEMONE_LOG` | – | Set to `1` to write the audit log |
+| `SYSTEMONE_LIVENESS` | on | Set to `0` to stop the periodic `GET /v1/models` liveness poll; judging is unaffected |
+| `SYSTEMONE_LIVENESS_MS` | `60000` | Liveness poll interval in ms, minimum 5000 |
 
 With any required variable missing the gate blocks every command with a
 `not configured` reason and sends nothing.

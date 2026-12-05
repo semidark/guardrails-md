@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import plugin, { parseSwitchArgument } from "./opencode-tui.ts"
+import plugin, { indicatorFor, parseSwitchArgument, type GateView } from "./opencode-tui.ts"
 import { GateRpc } from "./opencode-rpc.ts"
 
 type Command = { id: string; title: string; palette: boolean; slash: { name: string }; run: (input?: string) => Promise<void> }
@@ -7,17 +7,20 @@ type Layer = () => { commands: Command[] }
 
 const LOCATION = { directory: "/work/project" }
 
-function fakeContext(serverEnabled = true) {
+function fakeContext(serverEnabled = true, serverHealth: Record<string, unknown> | null = { state: "ok", at: 0 }) {
   let server = serverEnabled
+  let health = serverHealth
   let changed: ((event: unknown) => void) | undefined
-  const store = { enabled: true }
-  const status = vi.fn(async () => ({ enabled: server }))
+  const store = { enabled: true, health: null, missed: 0 }
+  const status = vi.fn(async () => ({ enabled: server, health }))
+  const check = vi.fn(async () => ({ enabled: server, health }))
   const setEnabled = vi.fn(async (input: { enabled: boolean }) => {
     server = input.enabled
-    return { enabled: server }
+    return { enabled: server, health }
   })
   const rpc = vi.fn(() => ({
     status,
+    check,
     setEnabled,
     events: {
       on: vi.fn((_name: string, handler: (event: unknown) => void) => {
@@ -29,7 +32,12 @@ function fakeContext(serverEnabled = true) {
   const layers: Layer[] = []
   const slot = vi.fn(() => () => {})
   const context = {
-    theme: { text: { feedback: { success: { base: "green" }, warning: { base: "yellow" } } } },
+    theme: {
+      text: {
+        muted: "gray",
+        feedback: { success: { base: "green" }, warning: { base: "yellow" }, error: { base: "red" }, info: { base: "blue" } },
+      },
+    },
     location: LOCATION,
     data: { location: { default: () => LOCATION } },
     client: { rpc },
@@ -47,6 +55,7 @@ function fakeContext(serverEnabled = true) {
     context,
     store,
     status,
+    check,
     setEnabled,
     rpc,
     command: () => layers[0]().commands[0],
@@ -190,5 +199,107 @@ describe("opencode TUI switch", () => {
     fake.status.mockResolvedValue({ enabled: true })
     await vi.advanceTimersByTimeAsync(15_000)
     expect(fake.store.enabled).toBe(true)
+  })
+})
+
+describe("indicatorFor", () => {
+  const view = (over: Partial<GateView> = {}): GateView => ({ enabled: true, health: null, missed: 0, ...over })
+
+  it.each([
+    ["healthy", view(), "⛨ gate on", "ok"],
+    ["paused by the user", view({ enabled: false }), "⚠ gate off", "warn"],
+    ["endpoint down", view({ health: { state: "error", detail: "endpoint unreachable", at: 0 } }), "⊘ gate error", "error"],
+    ["no config", view({ health: { state: "unconfigured", detail: "SYSTEMONE_MODEL missing", at: 0 } }), "⊘ gate: no config", "error"],
+    ["SYSTEMONE_GATE=off", view({ health: { state: "disabled", at: 0 } }), "⚠ gate off", "warn"],
+    ["no server", view({ missed: 3 }), "⊘ gate: no server", "muted"],
+  ])("Given %s, When the indicator is computed, Then it reads %j", (_name, input, label, tone) => {
+    const indicator = indicatorFor(input)
+    expect(indicator.label).toBe(label)
+    expect(indicator.tone).toBe(tone)
+  })
+
+  it("Given the endpoint is down while the switch is off, When the indicator is computed, Then the fault outranks the choice", () => {
+    expect(indicatorFor(view({ enabled: false, health: { state: "error", at: 0 } })).label).toBe("⊘ gate error")
+  })
+
+  it("Given two lost polls, When the indicator is computed, Then the last known state is still shown", () => {
+    expect(indicatorFor(view({ missed: 2 })).label).toBe("⛨ gate on")
+  })
+
+  it("Given an older server that reports no health, When the indicator is computed, Then it reads as healthy", () => {
+    expect(indicatorFor(view({ health: null })).tone).toBe("ok")
+  })
+})
+
+describe("opencode TUI endpoint health", () => {
+  const down = { state: "error", detail: "endpoint unreachable", at: Date.now() }
+
+  it("Given the endpoint is down, When the footer renders, Then a red error icon shows it", async () => {
+    const fake = fakeContext(true, down)
+    await load(fake)
+    expect(fake.footerIcon()).toMatchObject({ props: { children: "⊘ gate error", fg: "red" } })
+  })
+
+  it("Given the endpoint is not configured, When the footer renders, Then it says the config is missing", async () => {
+    const fake = fakeContext(true, { state: "unconfigured", detail: "SYSTEMONE_MODEL missing", at: 0 })
+    await load(fake)
+    expect(fake.footerIcon()).toMatchObject({ props: { children: "⊘ gate: no config", fg: "red" } })
+  })
+
+  it("Given opencode stops answering, When three polls pass, Then the footer says there is no server", async () => {
+    const fake = fakeContext()
+    fake.status.mockRejectedValue(new Error("connection refused"))
+    await load(fake)
+    // Two misses so far: the last known state is still shown, because a single
+    // lost poll is usually a restart, not an outage.
+    expect(fake.footerIcon().props.children).toBe("⛨ gate on")
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(fake.footerIcon()).toMatchObject({ props: { children: "⊘ gate: no server", fg: "gray" } })
+  })
+
+  it("Given the endpoint is down, When the footer is clicked, Then it re-checks instead of toggling", async () => {
+    const fake = fakeContext(true, down)
+    await load(fake)
+    fake.footerIcon().props.onMouseUp()
+    await vi.runOnlyPendingTimersAsync()
+    expect(fake.check).toHaveBeenCalledWith({}, { location: LOCATION })
+    expect(fake.setEnabled).not.toHaveBeenCalled()
+    expect(fake.context.ui.dialog.confirm).not.toHaveBeenCalled()
+  })
+
+  it("Given there is no server, When the footer is clicked, Then it asks the server again", async () => {
+    const fake = fakeContext()
+    fake.status.mockRejectedValue(new Error("connection refused"))
+    await load(fake)
+    await vi.advanceTimersByTimeAsync(30_000)
+    fake.status.mockResolvedValue({ enabled: true, health: { state: "ok", at: 0 } })
+    fake.footerIcon().props.onMouseUp()
+    await vi.runOnlyPendingTimersAsync()
+    expect(fake.store.missed).toBe(0)
+    expect(fake.setEnabled).not.toHaveBeenCalled()
+  })
+
+  it("Given SYSTEMONE_GATE=off, When the footer is clicked, Then it explains instead of toggling", async () => {
+    const fake = fakeContext(true, { state: "disabled", detail: "SYSTEMONE_GATE=off", at: 0 })
+    await load(fake)
+    fake.footerIcon().props.onMouseUp()
+    await vi.runOnlyPendingTimersAsync()
+    expect(fake.setEnabled).not.toHaveBeenCalled()
+    expect(fake.context.ui.toast.show).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringMatching(/SYSTEMONE_GATE=off/) }),
+    )
+  })
+
+  it("Given SYSTEMONE_GATE=off, When the palette is read, Then the command says the gate is inactive", async () => {
+    const fake = fakeContext(true, { state: "disabled", detail: "SYSTEMONE_GATE=off", at: 0 })
+    await load(fake)
+    expect(fake.command().title).toMatch(/inactive/)
+  })
+
+  it("Given a changed event carrying health, When it arrives, Then the footer shows the endpoint as down", async () => {
+    const fake = fakeContext()
+    await load(fake)
+    fake.emitChanged({ location: LOCATION, data: { enabled: true, health: down } })
+    expect(fake.footerIcon().props.children).toBe("⊘ gate error")
   })
 })

@@ -767,3 +767,141 @@ describe("runtime switch", () => {
     expect(gate.checkPath(join(dir, "GUARDRAILS.md"))).not.toBeNull()
   })
 })
+
+describe("probeEndpoint: liveness classification", () => {
+  async function probe() {
+    const core = await loadCore()
+    return core.probeEndpoint(core.endpointConfig()!)
+  }
+
+  it("Given a model list naming the model, When probed, Then the endpoint is ok", async () => {
+    mockAnswers({ data: [{ id: "test-model" }] })
+    expect(await probe()).toMatchObject({ state: "ok" })
+  })
+
+  it("Given a gateway without the /v1/models route, When probed, Then any answer counts as alive", async () => {
+    fetchMock.mockImplementation(async () => new Response("not found", { status: 404 }))
+    expect(await probe()).toMatchObject({ state: "ok" })
+  })
+
+  it("Given a rejected key, When probed, Then the error names the key", async () => {
+    fetchMock.mockImplementation(async () => new Response("", { status: 401 }))
+    expect(await probe()).toMatchObject({ state: "error", detail: expect.stringContaining("SYSTEMONE_API_KEY") })
+  })
+
+  it("Given a server error, When probed, Then the status is reported", async () => {
+    fetchMock.mockImplementation(async () => new Response("busy", { status: 503 }))
+    expect(await probe()).toMatchObject({ state: "error", detail: expect.stringContaining("503") })
+  })
+
+  it("Given no route to the host, When probed, Then it is unreachable", async () => {
+    fetchMock.mockImplementation(async () => {
+      throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } })
+    })
+    expect(await probe()).toMatchObject({ state: "error", detail: expect.stringContaining("ECONNREFUSED") })
+  })
+
+  it("Given the model is not loaded, When probed, Then the error names the model", async () => {
+    mockAnswers({ data: [{ id: "some-other-model" }] })
+    expect(await probe()).toMatchObject({ state: "error", detail: expect.stringContaining("test-model") })
+  })
+
+  it("Given a 200 that is not a model list, When probed, Then it is still alive", async () => {
+    fetchMock.mockImplementation(async () => new Response("hello", { status: 200 }))
+    expect(await probe()).toMatchObject({ state: "ok" })
+  })
+})
+
+describe("gate health", () => {
+  it("Given a fresh gate, When asked, Then health is ok", async () => {
+    const gate = await makeGate()
+    expect(gate.health()).toMatchObject({ state: "ok" })
+  })
+
+  it("Given the endpoint is not configured, When asked, Then health says what is missing", async () => {
+    const gate = await makeGate({ SYSTEMONE_MODEL: undefined })
+    expect(gate.health()).toMatchObject({ state: "unconfigured", detail: expect.stringContaining("SYSTEMONE_MODEL") })
+  })
+
+  it("Given SYSTEMONE_GATE=off, When asked, Then health says the gate is disabled", async () => {
+    const gate = await makeGate({ SYSTEMONE_GATE: "off" })
+    expect(gate.health()).toMatchObject({ state: "disabled" })
+  })
+
+  it("Given a failing judgement, When asked, Then health reports the endpoint as down", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await gate.check("rm -rf /data")
+    expect(gate.health()).toMatchObject({ state: "error", detail: "endpoint unreachable", failures: 1 })
+  })
+
+  it("Given a rate limited judgement, When asked, Then health says rate limited", async () => {
+    const gate = await makeGate()
+    fetchMock.mockImplementation(async () => new Response("slow down", { status: 429 }))
+    await gate.check("ls")
+    expect(gate.health()).toMatchObject({ state: "error", detail: expect.stringContaining("rate limited") })
+  })
+
+  it("Given a judgement that never answers, When asked, Then health says it timed out", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValue(Object.assign(new Error("The operation timed out"), { name: "TimeoutError" }))
+    await gate.check("ls")
+    expect(gate.health()).toMatchObject({ state: "error", detail: expect.stringContaining("10 s") })
+  })
+
+  it("Given a judgement that comes back, When asked, Then health is ok again", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValueOnce(new Error("fetch failed"))
+    await gate.check("ls")
+    expect(gate.health().state).toBe("error")
+    mockAnswers(allow)
+    await gate.check("ls")
+    expect(gate.health()).toMatchObject({ state: "ok" })
+  })
+
+  it("Given the same failure twice, When asked, Then the incident keeps its start time and counts up", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await gate.check("ls")
+    const first = gate.health()
+    await gate.check("ls")
+    const second = gate.health()
+    expect(second.at).toBe(first.at)
+    expect(second.failures).toBe(2)
+  })
+
+  it("Given a failed judgement, When a poll says the endpoint is fine, Then the judgement still outranks it", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValueOnce(new Error("fetch failed"))
+    await gate.check("ls")
+    mockAnswers({ data: [{ id: "test-model" }] })
+    await gate.probe()
+    expect(gate.health().state).toBe("error")
+  })
+
+  it("Given a failed poll, When a judgement succeeds, Then the verdict clears it", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValueOnce(new Error("fetch failed"))
+    await gate.probe()
+    expect(gate.health().state).toBe("error")
+    mockAnswers(allow)
+    await gate.check("ls")
+    expect(gate.health().state).toBe("ok")
+  })
+
+  it("Given a down endpoint, When the poll runs again the same way, Then the failure count grows without a new incident", async () => {
+    const gate = await makeGate()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await gate.probe()
+    const first = gate.health()
+    await gate.probe()
+    expect(gate.health()).toMatchObject({ state: "error", at: first.at, failures: 2 })
+  })
+
+  it("Given the configuration is missing, When the poll runs, Then nothing is requested", async () => {
+    const gate = await makeGate({ SYSTEMONE_BASE_URL: undefined })
+    await gate.probe()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(gate.health().state).toBe("unconfigured")
+  })
+})

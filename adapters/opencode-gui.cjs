@@ -1,5 +1,12 @@
 // Desktop GUI entry for OpenCode Desktop (Electron).
 // The host evaluates this file as CommonJS text; no bundled dependencies.
+//
+// Mirrors the TUI indicator (adapters/opencode-tui.ts): ⛨ judging, ⚠ a choice
+// not to judge, ⊘ it cannot judge. The server part owns the state; this file
+// only asks it over the GateRpc contract and mirrors the answer. The contract
+// is duplicated here by hand because the host loads this file as plain CommonJS
+// with no bundler and no import of the package's own modules — change
+// adapters/opencode-rpc.ts and change this too.
 const { Plugin, Slot } = require("@opencode/plugin/gui")
 const { Rpc } = require("@opencode/plugin/rpc")
 const { createEffect, createSignal, onCleanup } = require("solid-js")
@@ -7,6 +14,25 @@ const { createEffect, createSignal, onCleanup } = require("solid-js")
 // Mirrored contract matching adapters/opencode-rpc.ts
 const GATE_RPC_ID = "guardrails-md-gate"
 const stateSchema = {
+  type: "object",
+  properties: {
+    enabled: { type: "boolean" },
+    health: {
+      type: "object",
+      properties: {
+        state: { type: "string", enum: ["ok", "error", "unconfigured", "disabled"] },
+        detail: { type: "string" },
+        at: { type: "number" },
+        failures: { type: "number" },
+      },
+      required: ["state", "at"],
+      additionalProperties: false,
+    },
+  },
+  required: ["enabled"],
+  additionalProperties: false,
+}
+const switchSchema = {
   type: "object",
   properties: { enabled: { type: "boolean" } },
   required: ["enabled"],
@@ -18,12 +44,86 @@ const GateRpc = Rpc.define({
   id: GATE_RPC_ID,
   methods: {
     status: { input: noneSchema, output: stateSchema },
-    setEnabled: { input: stateSchema, output: stateSchema },
+    setEnabled: { input: switchSchema, output: stateSchema },
+    check: { input: noneSchema, output: stateSchema },
   },
   events: {
     changed: { schema: stateSchema },
   },
 })
+
+const MISS_LIMIT = 3
+const CONNECTING = "⛨ gate: ..."
+
+function formatAgo(at) {
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000))
+  if (seconds < 90) return `${seconds}s ago`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 90) return `${minutes}min ago`
+  return `${Math.round(minutes / 60)}h ago`
+}
+
+// Same table as indicatorFor() in adapters/opencode-tui.ts.
+function indicatorFor(view) {
+  if (view.missed >= MISS_LIMIT) {
+    return {
+      label: "⊘ gate: no server",
+      tone: "muted",
+      hint: `opencode has not answered the gate's status in ${view.missed} tries.\nClick to ask again.`,
+    }
+  }
+  const health = view.health
+  if (health && health.state === "unconfigured") {
+    return {
+      label: "⊘ gate: no config",
+      tone: "error",
+      hint: `${health.detail || "Endpoint not configured"}.\nEvery shell command is blocked until the operator sets them.`,
+    }
+  }
+  if (health && health.state === "error") {
+    const failures = health.failures > 1 ? ` (${health.failures} in a row)` : ""
+    return {
+      label: "⊘ gate error",
+      tone: "error",
+      hint: `${health.detail || "endpoint unreachable"}${failures}, ${formatAgo(health.at)}.\nShell commands are blocked (fail-closed). Click to check again.`,
+    }
+  }
+  if (health && health.state === "disabled") {
+    return {
+      label: "⚠ gate off",
+      tone: "warn",
+      hint: "SYSTEMONE_GATE=off — the gate is inactive for this process.\nThe switch here cannot change that.",
+    }
+  }
+  if (!view.enabled) {
+    return {
+      label: "⚠ gate off",
+      tone: "warn",
+      hint: "Shell commands in this project run unjudged.\nClick to turn judging back on.",
+    }
+  }
+  return {
+    label: "⛨ gate on",
+    tone: "ok",
+    hint: "Shell commands are judged before they run.\nClick to pause judging for this project.",
+  }
+}
+
+// The app's own tokens, with the palette's usual colors as fallbacks: the
+// Desktop extension API is experimental and the token names can move.
+const TONE_COLOR = {
+  ok: "var(--text-feedback-success, #3fb950)",
+  warn: "var(--text-feedback-warning, #d29922)",
+  error: "var(--text-feedback-error, #f85149)",
+  muted: "var(--text-muted, #8b949e)",
+}
+
+function toast(ctx, title, description, variant) {
+  if (!ctx.toast) return
+  // ToastOptions.variant is "default" | "success" | "error" | "loading": there
+  // is no warning tone here, unlike the TUI.
+  ctx.toast.show({ title, description, variant: variant ?? "default" })
+}
 
 module.exports = {
   default: Plugin.define({
@@ -32,7 +132,8 @@ module.exports = {
         at: "session.header",
         order: 10,
         render: (props) => {
-          const [enabled, setEnabled] = createSignal(null)
+          // enabled stays null until the server answers: unknown is not healthy.
+          const [view, setView] = createSignal({ enabled: null, health: null, missed: 0 })
           const [busy, setBusy] = createSignal(false)
           let toggle = () => {}
 
@@ -42,23 +143,20 @@ module.exports = {
           button.onclick = () => toggle()
 
           createEffect(() => {
-            const state = enabled()
-            const isBusy = busy()
-            button.disabled = state === null || isBusy
+            const current = view()
+            const connecting = current.enabled === null && current.missed < MISS_LIMIT
+            button.disabled = connecting || busy()
 
-            if (state === null) {
-              button.textContent = "⛨ gate: ..."
+            if (connecting) {
+              button.textContent = CONNECTING
               button.style.color = "var(--text-weak, #888)"
               button.title = "Guardrails gate status: connecting or unavailable."
-            } else if (state) {
-              button.textContent = "⛨ gate on"
-              button.style.color = "var(--text-feedback-success, #3fb950)"
-              button.title = "Guardrails gate: ON (bash judging active).\nClick to disable for this session/location."
-            } else {
-              button.textContent = "⚠ gate off"
-              button.style.color = "var(--text-feedback-warning, #d29922)"
-              button.title = "Guardrails gate: OFF (shell commands run unjudged).\nClick to enable."
+              return
             }
+            const indicator = indicatorFor(current)
+            button.textContent = indicator.label
+            button.style.color = TONE_COLOR[indicator.tone]
+            button.title = indicator.hint
           })
 
           createEffect(() => {
@@ -69,7 +167,7 @@ module.exports = {
             const client = server && server.client
             const activeView = props.active
 
-            setEnabled(null)
+            setView({ enabled: null, health: null, missed: 0 })
             setBusy(false)
             toggle = () => {}
 
@@ -77,15 +175,62 @@ module.exports = {
 
             let active = true
             let version = 0
-            let pending = false
             const rpc = client.rpc(GateRpc)
 
-            toggle = async () => {
-              if (!active || busy() || enabled() === null) return
-              const target = !enabled()
+            const mirror = (next) =>
+              setView({ enabled: next.enabled, health: next.health ?? null, missed: 0 })
 
+            async function refresh() {
+              try {
+                const res = await rpc.status({}, { location, signal: AbortSignal.timeout(8000) })
+                if (active) mirror(res)
+              } catch {
+                // opencode itself stopped answering. Keep counting so the
+                // indicator stops claiming a state it can no longer know.
+                const current = view()
+                if (active) setView({ enabled: current.enabled, health: current.health, missed: current.missed + 1 })
+              }
+            }
+
+            async function check() {
+              if (!active || busy()) return
+              setBusy(true)
+              try {
+                const res = await rpc.check({}, { location, signal: AbortSignal.timeout(12000) })
+                if (!active) return
+                mirror(res)
+                const down = res.health && res.health.state === "error"
+                toast(
+                  ctx,
+                  "Guardrails gate",
+                  down ? `Still down: ${(res.health && res.health.detail) || "endpoint unreachable"}` : "The endpoint answers.",
+                  down ? "default" : "success",
+                )
+              } catch (err) {
+                if (active) {
+                  toast(ctx, "Guardrails gate", `Could not reach the gate: ${String(err && err.message ? err.message : err)}`, "error")
+                }
+              } finally {
+                if (active) setBusy(false)
+              }
+            }
+
+            toggle = async () => {
+              if (!active || busy()) return
+              const current = view()
+              const indicator = indicatorFor(current)
+              if (indicator.tone === "muted") return refresh()
+              if (indicator.tone === "error") return check()
+              if (current.health && current.health.state === "disabled") {
+                toast(ctx, "Guardrails gate", "SYSTEMONE_GATE=off — the gate is inactive for this process, so there is nothing to switch.")
+                return
+              }
+              if (current.enabled === null) return
+
+              const target = !current.enabled
               if (!target) {
-                // Confirm before turning off, matching TUI behavior
+                // Unchanged from before this branch: see issue #1 for the
+                // fail-closed fix, deliberately kept out of this branch.
                 const confirmed = ctx.dialogs
                   ? await ctx.dialogs.confirm({
                       title: "Disable the guardrails gate?",
@@ -106,25 +251,18 @@ module.exports = {
                 const res = await rpc.setEnabled({ enabled: target }, { location, signal: AbortSignal.timeout(8000) })
                 if (active && version === started) {
                   version++
-                  setEnabled(res.enabled)
-                  if (ctx.toast) {
-                    ctx.toast.show({
-                      title: "Guardrails gate",
-                      description: res.enabled ? "On — shell commands are judged again." : "Off — shell commands run unjudged.",
-                      variant: res.enabled ? "success" : "warning",
-                    })
-                  }
+                  mirror(res)
+                  toast(
+                    ctx,
+                    "Guardrails gate",
+                    res.enabled ? "On — shell commands are judged again." : "Off — shell commands run unjudged.",
+                    res.enabled ? "success" : "default",
+                  )
                 }
               } catch (err) {
                 if (active && version === started) {
                   version++
-                  if (ctx.toast) {
-                    ctx.toast.show({
-                      title: "Guardrails gate",
-                      description: `Could not reach the gate: ${String(err && err.message ? err.message : err)}`,
-                      variant: "error",
-                    })
-                  }
+                  toast(ctx, "Guardrails gate", `Could not reach the gate: ${String(err && err.message ? err.message : err)}`, "error")
                 }
               } finally {
                 if (active) setBusy(false)
@@ -135,26 +273,8 @@ module.exports = {
               if (!active) return
               if (event.location && location && event.location.directory && location.directory && event.location.directory !== location.directory) return
               version++
-              if (event.data && typeof event.data.enabled === "boolean") {
-                setEnabled(event.data.enabled)
-              }
+              mirror(event.data)
             })
-
-            const refresh = async () => {
-              if (pending) return
-              pending = true
-              const started = version
-              try {
-                const res = await rpc.status({}, { location, signal: AbortSignal.timeout(8000) })
-                if (active && version === started && res && typeof res.enabled === "boolean") {
-                  setEnabled(res.enabled)
-                }
-              } catch {
-                // Keep current state on transient failure
-              } finally {
-                pending = false
-              }
-            }
 
             void refresh()
             const timer = setInterval(refresh, 15000)

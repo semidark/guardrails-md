@@ -1,12 +1,22 @@
 /**
- * guardrails-md TUI part (opencode 2): the human's switch for the gate.
+ * guardrails-md TUI part (opencode 2): the human's switch for the gate, and the
+ * always-visible answer to "is the decision model even reachable?".
  *
  * `/guardrails` (also in the command palette) toggles model judging for the
  * current project location; `/guardrails on` and `/guardrails off` set it.
- * Turning it off asks for confirmation, and the prompt footer carries a status
- * icon: green ⛨ gate on while judging runs, warning ⚠ gate off while paused.
- * The server part owns the state, starts enabled and resets
- * to enabled when opencode restarts — this file only asks it over the GateRpc
+ * Turning it off asks for confirmation. The prompt footer carries the status:
+ *
+ *   ⛨ gate on          judging, endpoint reachable         green
+ *   ⚠ gate off         paused by you, or SYSTEMONE_GATE=off  amber
+ *   ⊘ gate error       the endpoint cannot be reached       red
+ *   ⊘ gate: no config  SYSTEMONE_* is incomplete          red
+ *   ⊘ gate: no server  opencode stopped answering          muted
+ *
+ * Three glyphs, three meanings: ⛨ is judging, ⚠ is a choice not to judge, ⊘ is
+ * that it cannot judge. The words carry which ⊘ it is.
+ *
+ * The server part owns all of this state and starts enabled and resets to
+ * enabled when opencode restarts — this file only asks it over the GateRpc
  * contract and mirrors the answer.
  *
  * A plain object of the shape Plugin.define returns, so the package keeps no
@@ -16,14 +26,22 @@
  * without a compile step.
  */
 import type { Plugin } from "@opencode/plugin/tui"
+import type { Health } from "../core.ts"
 // @ts-expect-error provided at runtime by opencode's bun-plugin-opentui-runtime-modules
 import { jsx } from "@opentui/solid/jsx-runtime"
 import { GateRpc } from "./opencode-rpc.ts"
 
 type Context = Plugin.Context
 type Location = NonNullable<Context["location"]>
+type Tone = "ok" | "warn" | "error" | "muted"
+
+export type GateView = { enabled: boolean; health: Health | null; missed: number }
+export type Indicator = { label: string; tone: Tone; hint: string }
 
 const REFRESH_MS = 15_000
+// Status calls are polled every REFRESH_MS, so three misses is roughly 45 s of
+// silence: long enough to survive a restart, short enough to stop lying.
+const MISS_LIMIT = 3
 
 export function parseSwitchArgument(input: string | undefined): boolean | "toggle" | undefined {
   const word = (input ?? "").trim().toLowerCase()
@@ -33,23 +51,86 @@ export function parseSwitchArgument(input: string | undefined): boolean | "toggl
   return undefined
 }
 
+function formatAgo(at: number): string {
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000))
+  if (seconds < 90) return `${seconds}s ago`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 90) return `${minutes}min ago`
+  return `${Math.round(minutes / 60)}h ago`
+}
+
+/**
+ * The one place that decides what the indicator says. `health` is null when the
+ * server has never reported any — an older server, or the first poll — and that
+ * reads as healthy, because that is what the gate has been doing all along.
+ */
+export function indicatorFor(view: GateView): Indicator {
+  if (view.missed >= MISS_LIMIT) {
+    return {
+      label: "⊘ gate: no server",
+      tone: "muted",
+      hint: `opencode has not answered the gate's status in ${view.missed} tries.\nClick to ask again.`,
+    }
+  }
+  const health = view.health
+  if (health?.state === "unconfigured") {
+    return {
+      label: "⊘ gate: no config",
+      tone: "error",
+      hint: `${health.detail ?? "Endpoint not configured"}.\nEvery shell command is blocked until the operator sets them.`,
+    }
+  }
+  if (health?.state === "error") {
+    const failures = health.failures && health.failures > 1 ? ` (${health.failures} in a row)` : ""
+    return {
+      label: "⊘ gate error",
+      tone: "error",
+      hint: `${health.detail ?? "endpoint unreachable"}${failures}, ${formatAgo(health.at)}.\nShell commands are blocked (fail-closed). Click to check again.`,
+    }
+  }
+  if (health?.state === "disabled") {
+    return {
+      label: "⚠ gate off",
+      tone: "warn",
+      hint: "SYSTEMONE_GATE=off — the gate is inactive for this process.\nThe switch here cannot change that.",
+    }
+  }
+  if (!view.enabled) {
+    return {
+      label: "⚠ gate off",
+      tone: "warn",
+      hint: "Shell commands in this project run unjudged.\nClick to turn judging back on.",
+    }
+  }
+  return { label: "⛨ gate on", tone: "ok", hint: "Shell commands are judged before they run.\nClick to pause judging for this project." }
+}
+
 export default {
   id: "guardrails-md.tui",
   async setup(context: Context) {
-    const [state, update] = context.storage.memory("gate", { initial: { enabled: true } })
+    const [state, update] = context.storage.memory("gate", {
+      initial: { enabled: true, health: null, missed: 0 } satisfies GateView,
+    })
     const location = (): Location => context.location ?? context.data.location.default()
     // Read the client at call time: it is replaced when the server restarts.
     const gate = () => context.client.rpc(GateRpc)
-    const mirror = (enabled: boolean) =>
+    const mirror = (next: { enabled: boolean; health?: Health | null }) =>
       update((draft) => {
-        draft.enabled = enabled
+        draft.enabled = next.enabled
+        draft.health = next.health ?? null
+        draft.missed = 0
       })
 
     async function refresh(): Promise<void> {
       try {
-        mirror((await gate().status({}, { location: location() })).enabled)
+        mirror(await gate().status({}, { location: location() }))
       } catch {
-        // Server unreachable or the gate not loaded there: keep the last answer.
+        // The opencode server itself is unreachable, or the gate is not loaded
+        // there. Nothing can tell the truth any more, so say that instead of
+        // keeping a stale green.
+        update((draft) => {
+          draft.missed += 1
+        })
       }
     }
 
@@ -66,11 +147,32 @@ export default {
       }
       try {
         const result = await gate().setEnabled({ enabled }, { location: location() })
-        mirror(result.enabled)
+        mirror(result)
         context.ui.toast.show({
           title: "Guardrails gate",
           message: result.enabled ? "On — shell commands are judged again." : "Off — shell commands run unjudged.",
           variant: result.enabled ? "success" : "warning",
+        })
+      } catch (error) {
+        context.ui.toast.show({
+          title: "Guardrails gate",
+          message: `Could not reach the gate: ${String((error as { message?: unknown })?.message ?? error)}`,
+          variant: "error",
+        })
+      }
+    }
+
+    // One poll now, so an endpoint that came back does not have to wait out the
+    // interval before the indicator believes it.
+    async function check(): Promise<void> {
+      try {
+        const next = await gate().check({}, { location: location() })
+        mirror(next)
+        const down = next.health?.state === "error"
+        context.ui.toast.show({
+          title: "Guardrails gate",
+          message: down ? `Still down: ${next.health?.detail ?? "endpoint unreachable"}` : "The endpoint answers.",
+          variant: down ? "warning" : "success",
         })
       } catch (error) {
         context.ui.toast.show({
@@ -91,12 +193,32 @@ export default {
       await set(wanted === "toggle" ? !state.enabled : wanted)
     }
 
+    async function click(): Promise<void> {
+      const view = indicatorFor(state)
+      if (view.tone === "muted") return void (await refresh())
+      if (view.tone === "error") return void (await check())
+      if (state.health?.state === "disabled") {
+        context.ui.toast.show({
+          title: "Guardrails gate",
+          message: "SYSTEMONE_GATE=off — the gate is inactive for this process, so there is nothing to switch.",
+          variant: "info",
+        })
+        return
+      }
+      await run()
+    }
+
     context.keymap.layer(() => ({
       mode: "global",
       commands: [
         {
           id: "guardrails-md.toggle",
-          title: state.enabled ? "Guardrails gate: turn off" : "Guardrails gate: turn on (currently OFF)",
+          title:
+            state.health?.state === "disabled"
+              ? "Guardrails gate: inactive (SYSTEMONE_GATE=off)"
+              : state.enabled
+                ? "Guardrails gate: turn off"
+                : "Guardrails gate: turn on (currently OFF)",
           group: "Guardrails",
           palette: true,
           slash: { name: "guardrails", arguments: true },
@@ -105,20 +227,37 @@ export default {
       ],
     }))
 
+    // text.muted is a plain color and feedback.* entries are scales with .base;
+    // accept either shape rather than betting on one.
+    const color = (token: unknown, fallback: string): string => {
+      if (typeof token === "string") return token
+      const base = (token as { base?: unknown })?.base
+      return typeof base === "string" ? base : fallback
+    }
+    const tone = (indicator: Indicator): string => {
+      const feedback = context.theme.text.feedback
+      if (indicator.tone === "ok") return feedback.success.base
+      if (indicator.tone === "warn") return feedback.warning.base
+      if (indicator.tone === "error") return feedback.error.base
+      return color((context.theme.text as { muted?: unknown }).muted, feedback.info.base)
+    }
+
     const stopSlot = context.ui.slot({
       append: "prompt.footer.status",
-      render: () =>
-        jsx("text", {
+      render: () => {
+        const indicator = indicatorFor(state)
+        return jsx("text", {
           flexShrink: 0,
           wrapMode: "none",
-          fg: state.enabled ? context.theme.text.feedback.success.base : context.theme.text.feedback.warning.base,
-          onMouseUp: () => void run(),
-          children: state.enabled ? "⛨ gate on" : "⚠ gate off",
-        }),
+          fg: tone(indicator),
+          onMouseUp: () => void click(),
+          children: indicator.label,
+        })
+      },
     })
 
     const stopEvents = gate().events.on("changed", (event) => {
-      if (event.location.directory === location().directory) mirror(event.data.enabled)
+      if (event.location.directory === location().directory) mirror(event.data)
     })
     // The server resets to on after a restart; events sent meanwhile are missed.
     const timer = setInterval(() => void refresh(), REFRESH_MS)

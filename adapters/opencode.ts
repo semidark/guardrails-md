@@ -20,13 +20,20 @@
  * Runtime switch (2.x only): the TUI part toggles model judging per project
  * location over the GateRpc contract. It starts on and resets to on whenever
  * the plugin loads; protected paths stay enforced while it is off.
+ *
+ * Health (2.x only): the gate reports whether it can actually reach the
+ * endpoint — ok, error, unconfigured, or disabled — and the UIs only mirror
+ * that answer. A cheap GET /v1/models poll runs between commands so an outage
+ * shows before a command pays a timeout for the news; SYSTEMONE_LIVENESS=0
+ * stops it. Events are emitted on transitions only.
  */
 import type { Plugin as V1Plugin } from "@opencode-ai/plugin"
 import type { Plugin as V2 } from "@opencode/plugin"
-import { createGate, type Block, type Harness } from "../core.ts"
+import { createGate, livenessEnabled, livenessIntervalMs, missingConfig, type Block, type Harness, type Health } from "../core.ts"
 import { GATE_RPC_ID, GateRpc } from "./opencode-rpc.ts"
 
 type Gate = ReturnType<typeof createGate>
+type GateState = { enabled: boolean; health: Health }
 type Args = { command?: unknown; filePath?: unknown; path?: unknown; patchText?: unknown } | undefined
 
 function opencode(): Harness {
@@ -111,18 +118,73 @@ export default {
   id: "guardrails-md",
   async setup(ctx) {
     const gate = createGate(opencode(), ctx.location.directory)
-    await ctx.tool.hook("execute.before", (event) => guard(gate, event.tool, event.input as Args))
+
+    // Health is reported, never inferred by the UI: the widget only mirrors
+    // what the gate that actually calls the endpoint says.
+    const state = (): GateState => ({ enabled: gate.isEnabled(), health: gate.health() })
+    // Emissions are deduplicated on what the indicator shows, not on the raw
+    // object: a poll that fails the same way every minute carries a growing
+    // failure count, and broadcasting that would wake every UI once a minute
+    // for news nobody has missed.
+    const signature = (current: GateState) =>
+      `${current.enabled}|${current.health.state}|${current.health.detail ?? ""}`
+    let published = ""
+    let registration: { events: { emit: (name: string, data: unknown) => Promise<void> } } | null = null
+
+    async function publish(): Promise<GateState> {
+      const current = state()
+      const bound = registration
+      const next = signature(current)
+      if (bound && next !== published) {
+        published = next
+        // A failed emit must never change what the gate does to a command.
+        try {
+          await bound.events.emit("changed", current)
+        } catch {
+          // The UIs also poll, so a lost event costs a refresh, not correctness.
+        }
+      }
+      return current
+    }
+
+    // Judging is where the gate finds out the endpoint is down, so every command
+    // ends with a publish: the indicator has to react to a failure, not only to
+    // a click. The block still propagates once the emit is out of the way.
+    await ctx.tool.hook("execute.before", async (event) => {
+      try {
+        await guard(gate, event.tool, event.input as Args)
+      } finally {
+        await publish()
+      }
+    })
+
     if (!ctx.rpc?.register) return
-    // Handlers must return promises: opencode 2.3.2 calls .then on the result.
-    const registration = await ctx.rpc.register(GateRpc, {
-      status: async () => ({ enabled: gate.isEnabled() }),
+    registration = await ctx.rpc.register(GateRpc, {
+      // Handlers must return promises: opencode 2.3.2 calls .then on the result.
+      status: async () => state(),
       setEnabled: async (input) => {
         gate.setEnabled((input as { enabled: boolean }).enabled === true)
-        const state = { enabled: gate.isEnabled() }
-        await registration.events.emit("changed", state)
-        return state
+        return publish()
+      },
+      // An explicit click always probes, even with background polling off.
+      check: async () => {
+        await gate.probe()
+        return publish()
       },
     })
+    published = signature(state())
+
+    if (!livenessEnabled() || missingConfig().length > 0 || process.env.SYSTEMONE_GATE === "off") return
+    // Cheap early warning between commands: an endpoint that dies while nothing
+    // runs should show before the next command pays a timeout for the news.
+    // One timer per project location, because the gate is per location.
+    const timer = setInterval(() => void poll(), livenessIntervalMs())
+    async function poll(): Promise<void> {
+      await gate.probe()
+      await publish()
+    }
+    void poll()
+    return () => clearInterval(timer)
   },
   server,
 } satisfies V2.Plugin & { server: V1Plugin }

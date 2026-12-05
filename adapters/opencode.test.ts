@@ -58,6 +58,9 @@ beforeEach(() => {
   vi.stubEnv("SYSTEMONE_GATE", undefined)
   vi.stubEnv("SYSTEMONE_THRESHOLD", undefined)
   vi.stubEnv("SYSTEMONE_COOLDOWN", undefined)
+  // Off here so a background poll cannot show up in fetch assertions that are
+  // about judging. The poll has its own block below.
+  vi.stubEnv("SYSTEMONE_LIVENESS", "0")
   vi.stubGlobal("fetch", fetchMock)
   showToast.mockResolvedValue(undefined)
   mockAnswers(allow)
@@ -267,8 +270,9 @@ describe("opencode 2 adapter", () => {
 })
 
 type Handlers = {
-  status: () => Promise<{ enabled: boolean }>
-  setEnabled: (input: unknown) => Promise<{ enabled: boolean }>
+  status: () => Promise<{ enabled: boolean; health?: { state: string; detail?: string } }>
+  setEnabled: (input: unknown) => Promise<{ enabled: boolean; health?: { state: string } }>
+  check: () => Promise<{ enabled: boolean; health?: { state: string; detail?: string } }>
 }
 
 async function setupV2WithRpc() {
@@ -292,13 +296,19 @@ describe("opencode 2 adapter: runtime switch", () => {
     const { register, handlers, GateRpc } = await setupV2WithRpc()
     expect(register).toHaveBeenCalledWith(GateRpc, expect.any(Object))
     expect(handlers.status()).toBeInstanceOf(Promise)
-    await expect(handlers.status()).resolves.toEqual({ enabled: true })
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
   })
 
   it("Given the switch turned off, When shell runs, Then the model is not asked and the command passes", async () => {
     mockAnswers(blockDestructive)
     const { hook, handlers } = await setupV2WithRpc()
-    await expect(handlers.setEnabled({ enabled: false })).resolves.toEqual({ enabled: false })
+    await expect(handlers.setEnabled({ enabled: false })).resolves.toEqual({
+      enabled: false,
+      health: expect.objectContaining({ state: "ok" }),
+    })
     await expect(hook({ tool: "shell", input: { command: "rm -rf /data" } })).resolves.toBeUndefined()
     expect(fetchMock).not.toHaveBeenCalled()
   })
@@ -320,7 +330,10 @@ describe("opencode 2 adapter: runtime switch", () => {
   it("Given a switch change, When it is applied, Then a changed event carries the new state", async () => {
     const { handlers, emit } = await setupV2WithRpc()
     await handlers.setEnabled({ enabled: false })
-    expect(emit).toHaveBeenCalledWith("changed", { enabled: false })
+    expect(emit).toHaveBeenCalledWith("changed", {
+      enabled: false,
+      health: expect.objectContaining({ state: "ok" }),
+    })
   })
 
   it("Given the RPC contract, When its methods are read, Then every method declares an input schema", async () => {
@@ -332,7 +345,10 @@ describe("opencode 2 adapter: runtime switch", () => {
     const first = await setupV2WithRpc()
     await first.handlers.setEnabled({ enabled: false })
     const second = await setupV2WithRpc()
-    await expect(second.handlers.status()).resolves.toEqual({ enabled: true })
+    await expect(second.handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
   })
 
   it.each([
@@ -358,5 +374,122 @@ describe("opencode 2 adapter: runtime switch", () => {
     await expect(
       hook({ tool: "shell", input: { command: "opencode api post /api/rpc/guardrails-md-gate/status" } }),
     ).resolves.toBeUndefined()
+  })
+})
+
+function livenessCalls() {
+  return fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/v1/models"))
+}
+
+describe("opencode 2 adapter: endpoint health", () => {
+  it("Given a judgement failure, When status is read, Then health reports the endpoint down", async () => {
+    const { hook, handlers } = await setupV2WithRpc()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await expect(hook({ tool: "shell", input: { command: "ls" } })).rejects.toThrow(/endpoint unreachable/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "error", detail: "endpoint unreachable" }),
+    })
+  })
+
+  it("Given health goes down, When it happens, Then exactly one changed event carries it", async () => {
+    const { hook, handlers, emit } = await setupV2WithRpc()
+    emit.mockClear()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await expect(hook({ tool: "shell", input: { command: "ls" } })).rejects.toThrow()
+    await expect(hook({ tool: "shell", input: { command: "ls" } })).rejects.toThrow()
+    await expect(hook({ tool: "shell", input: { command: "ls" } })).rejects.toThrow()
+    expect(emit).toHaveBeenCalledTimes(1)
+    expect(emit).toHaveBeenCalledWith("changed", {
+      enabled: true,
+      health: expect.objectContaining({ state: "error" }),
+    })
+  })
+
+  it("Given a down endpoint, When it answers again, Then the recovery is emitted too", async () => {
+    const { hook, emit } = await setupV2WithRpc()
+    emit.mockClear()
+    fetchMock.mockRejectedValueOnce(new Error("fetch failed"))
+    await expect(hook({ tool: "shell", input: { command: "ls" } })).rejects.toThrow()
+    mockAnswers(allow)
+    await expect(hook({ tool: "shell", input: { command: "ls" } })).resolves.toBeUndefined()
+    expect(emit).toHaveBeenCalledTimes(2)
+    expect(emit).toHaveBeenLastCalledWith("changed", {
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given a down endpoint, When check is called, Then one liveness request runs and the answer is reported", async () => {
+    const { handlers } = await setupV2WithRpc()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await handlers.check()
+    expect(livenessCalls()).toHaveLength(1)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "error" }),
+    })
+
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ data: [{ id: "test-model" }] }), { status: 200 }))
+    await expect(handlers.check()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given liveness polling is on, When setup runs and the interval passes, Then the endpoint is polled", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubEnv("SYSTEMONE_LIVENESS", "1")
+      vi.stubEnv("SYSTEMONE_LIVENESS_MS", "30000")
+      await setupV2WithRpc()
+      await vi.runOnlyPendingTimersAsync()
+      expect(livenessCalls().length).toBeGreaterThanOrEqual(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("Given liveness polling is on and the endpoint dies, When the interval passes, Then the indicator is told", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.stubEnv("SYSTEMONE_LIVENESS", "1")
+      vi.stubEnv("SYSTEMONE_LIVENESS_MS", "30000")
+      const { emit } = await setupV2WithRpc()
+      await vi.runOnlyPendingTimersAsync()
+      emit.mockClear()
+      fetchMock.mockRejectedValue(new Error("fetch failed"))
+      await vi.advanceTimersByTimeAsync(30000)
+      expect(emit).toHaveBeenCalledWith("changed", {
+        enabled: true,
+        health: expect.objectContaining({ state: "error" }),
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("Given liveness polling is off, When setup runs, Then nothing is polled", async () => {
+    await setupV2WithRpc()
+    expect(livenessCalls()).toHaveLength(0)
+  })
+
+  it("Given the endpoint is not configured, When status is read, Then health says so instead of ok", async () => {
+    vi.stubEnv("SYSTEMONE_API_KEY", undefined)
+    delete process.env.SYSTEMONE_API_KEY
+    const { handlers } = await setupV2WithRpc()
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "unconfigured" }),
+    })
+  })
+
+  it("Given SYSTEMONE_GATE=off, When status is read, Then health says the gate is disabled", async () => {
+    vi.stubEnv("SYSTEMONE_GATE", "off")
+    const { handlers } = await setupV2WithRpc()
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "disabled" }),
+    })
   })
 })
