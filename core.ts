@@ -39,7 +39,7 @@
  * Config: SYSTEMONE_BASE_URL, SYSTEMONE_API_KEY, SYSTEMONE_MODEL (all
  * required), SYSTEMONE_THRESHOLD (0.7), SYSTEMONE_FAIL_OPEN=1,
  * SYSTEMONE_GATE=off, SYSTEMONE_COOLDOWN=1, SYSTEMONE_LOG=1,
- * SYSTEMONE_LIVENESS=0, SYSTEMONE_LIVENESS_MS.
+ * SYSTEMONE_LIVENESS=0, SYSTEMONE_LIVENESS_MS, SYSTEMONE_ANNOUNCE=0.
  */
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
@@ -282,6 +282,55 @@ export function livenessEnabled(): boolean {
 export function livenessIntervalMs(): number {
   const raw = Number(process.env.SYSTEMONE_LIVENESS_MS)
   return Number.isFinite(raw) && raw >= 5_000 ? raw : LIVENESS_DEFAULT_MS
+}
+
+// --- agent announcement ------------------------------------------------------
+// The gate tells the agent about its own state — paused, endpoint down,
+// unconfigured — so the human does not have to type it into every session.
+// The harness adapter decides the channel (opencode 2: a durable per-session
+// instruction entry); core only answers whether announcing is switched on and
+// what the one status line says.
+export function announceEnabled(): boolean {
+  return !/^(0|false|no)$/i.test(process.env.SYSTEMONE_ANNOUNCE ?? "")
+}
+
+// The same constant judgeCommand() branches on, so the status line can never
+// disagree with what a failing endpoint actually does to a command.
+export function failOpenEnabled(): boolean {
+  return FAIL_OPEN
+}
+
+/**
+ * The one line the agent reads about the gate. The order mirrors
+ * judgeCommand() exactly, because a status line that contradicts enforcement
+ * is worse than none: SYSTEMONE_GATE=off first (nothing is enforced, not even
+ * protected paths), then the human's pause (commands run unjudged even while
+ * the endpoint is down or unconfigured — judgeCommand returns before either
+ * check), then configuration, then endpoint state. health.detail is
+ * interpolated verbatim — it already names the failure ("endpoint unreachable
+ * — …", "authentication failed …") — and never contains a command or a key.
+ */
+export function statusLine(
+  state: { enabled: boolean; health: Pick<Health, "state" | "detail"> },
+  failOpen = FAIL_OPEN,
+): string {
+  const { enabled, health } = state
+  if (health.state === "disabled") {
+    return "Guardrails gate: disabled (SYSTEMONE_GATE=off). Shell commands and protected-file checks are inactive for this process."
+  }
+  if (!enabled) {
+    return "Guardrails gate: PAUSED by your human. Shell commands are NOT judged right now — do not assume a command was reviewed. Protected files stay blocked."
+  }
+  if (health.state === "unconfigured") {
+    return `Guardrails gate: not configured (${health.detail ?? "SYSTEMONE_* missing"}) — every shell command is blocked (fail-closed).`
+  }
+  if (health.state === "error") {
+    const detail = health.detail ?? "endpoint unreachable"
+    return failOpen
+      ? `Guardrails gate: ${detail}. Running fail-open — shell commands are NOT judged right now. Protected files stay blocked.`
+      : `Guardrails gate: ${detail}. Shell commands are blocked (fail-closed) — do not retry in a loop; ask your human.`
+  }
+  return "Guardrails gate: judging every shell command. A refusal from the gate arrives as a tool error."
 }
 
 function unreachableDetail(err: unknown): string {

@@ -289,6 +289,29 @@ endpoint; the TUI and Desktop only mirror it. Two signals feed it:
 Status changes are pushed to the UIs on transitions only, so an endpoint that
 stays down does not broadcast once a minute.
 
+### What the agent sees (opencode 2)
+
+The agent is told about the gate too, so you do not have to type it into every
+session. Each session carries one durable instruction entry (key
+`guardrails-gate`) with a single status line; opencode announces changes at the
+next step boundary without queuing a message turn. The line is always present —
+healthy included — and states what actually happens to commands:
+
+| Situation | What the agent reads |
+| --- | --- |
+| Judging, endpoint ok | every shell command is judged; refusals arrive as tool errors |
+| You paused the gate | commands are **not** judged — do not assume one was reviewed; protected files stay blocked |
+| `SYSTEMONE_GATE=off` | nothing is enforced for this process, protected files included |
+| Endpoint down (default) | commands are blocked fail-closed — do not retry in a loop |
+| Endpoint down + `SYSTEMONE_FAIL_OPEN=1` | commands run **unjudged** while the endpoint is down |
+| `SYSTEMONE_*` incomplete | every command is blocked (fail-closed) |
+
+The wording follows what the gate actually enforces: a pause while the endpoint
+is down says "not judged", not "blocked". The line never contains a command or
+a key. `SYSTEMONE_ANNOUNCE=0` stops further writes; entries already attached
+to old sessions stay with them. A failed write never changes what the gate
+does to a command — it is retried at the next prompt or tool call.
+
 ## Git pre-commit hook
 
 The same judgement works as a git pre-commit hook: every commit's staged
@@ -488,6 +511,7 @@ sandboxes and human review still matter.
 | `SYSTEMONE_LOG` | – | Set to `1` to write the audit log |
 | `SYSTEMONE_LIVENESS` | on | Set to `0` to stop the periodic `GET /v1/models` liveness poll; judging is unaffected |
 | `SYSTEMONE_LIVENESS_MS` | `60000` | Liveness poll interval in ms, minimum 5000 |
+| `SYSTEMONE_ANNOUNCE` | on | Set to `0` to stop announcing gate status to the agent (opencode 2); judging is unaffected |
 
 With any required variable missing the gate blocks every command with a
 `not configured` reason and sends nothing.

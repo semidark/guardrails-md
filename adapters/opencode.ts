@@ -26,10 +26,26 @@
  * that answer. A cheap GET /v1/models poll runs between commands so an outage
  * shows before a command pays a timeout for the news; SYSTEMONE_LIVENESS=0
  * stops it. Events are emitted on transitions only.
+ *
+ * Announcement (2.x only): the same state reaches the agent as a durable
+ * per-session instruction entry (key "guardrails-gate"), which opencode
+ * announces at the next step boundary without queuing a message turn. One
+ * line, always present, deduplicated per session; SYSTEMONE_ANNOUNCE=0 stops
+ * it. A failed announcement never changes what the gate does to a command.
  */
 import type { Plugin as V1Plugin } from "@opencode-ai/plugin"
 import type { Plugin as V2 } from "@opencode/plugin"
-import { createGate, livenessEnabled, livenessIntervalMs, missingConfig, type Block, type Harness, type Health } from "../core.ts"
+import {
+  announceEnabled,
+  createGate,
+  livenessEnabled,
+  livenessIntervalMs,
+  missingConfig,
+  statusLine,
+  type Block,
+  type Harness,
+  type Health,
+} from "../core.ts"
 import { GATE_RPC_ID, GateRpc } from "./opencode-rpc.ts"
 
 type Gate = ReturnType<typeof createGate>
@@ -128,21 +144,84 @@ export default {
     // for news nobody has missed.
     const signature = (current: GateState) =>
       `${current.enabled}|${current.health.state}|${current.health.detail ?? ""}`
-    let published = ""
+    let published = signature(state())
     let registration: { events: { emit: (name: string, data: unknown) => Promise<void> } } | null = null
+
+    // --- agent announcement ---------------------------------------------------
+    // One durable instruction entry per session carries the status line;
+    // opencode announces changes at the next step boundary. Everything here is
+    // best-effort: a failed notification must never change what the gate does
+    // to a command, and a build without the session API just does not announce.
+    const session = (ctx as {
+      session?: {
+        hook?: (name: string, cb: (event: { sessionID: string }) => Promise<void>) => unknown
+        instructions?: { entry?: { put?: (input: { sessionID: string; key: string; value: string }) => Promise<unknown> } }
+      }
+    }).session
+    const entry = session?.instructions?.entry
+    const canAnnounce = announceEnabled() && typeof entry?.put === "function" && typeof session?.hook === "function"
+    const ANNOUNCE_KEY = "guardrails-gate"
+    const SEEN_MAX = 32
+    // sessionID → last line written, most-recently-used last. Bounded: the
+    // gate is per location and a long-lived server sees many sessions, and
+    // fan-out only needs the sessions that are plausibly still open.
+    const seen = new Map<string, string>()
+    // One write chain per session: a slow failing put must not land on the
+    // server after a newer one, and must not delete a newer cache entry.
+    const inFlight = new Map<string, Promise<void>>()
+
+    function touch(sessionID: string, line: string): void {
+      seen.delete(sessionID)
+      seen.set(sessionID, line)
+      while (seen.size > SEEN_MAX) seen.delete(seen.keys().next().value as string)
+    }
+
+    async function writeLine(sessionID: string): Promise<void> {
+      // Computed when this turn starts, so a burst of transitions coalesces
+      // into the newest line instead of announcing every intermediate one.
+      const line = statusLine(state())
+      if (seen.get(sessionID) === line) {
+        touch(sessionID, line)
+        return
+      }
+      touch(sessionID, line)
+      try {
+        await entry!.put!({ sessionID, key: ANNOUNCE_KEY, value: line })
+      } catch {
+        // Retry on the next sync — but only if nothing newer landed meanwhile.
+        if (seen.get(sessionID) === line) seen.delete(sessionID)
+      }
+    }
+
+    function sync(sessionID: string | undefined): Promise<void> {
+      if (!canAnnounce || !sessionID) return Promise.resolve()
+      const prev = inFlight.get(sessionID) ?? Promise.resolve()
+      const run = prev.then(() => writeLine(sessionID)).catch(() => {})
+      inFlight.set(sessionID, run)
+      return run.finally(() => {
+        if (inFlight.get(sessionID) === run) inFlight.delete(sessionID)
+      })
+    }
 
     async function publish(): Promise<GateState> {
       const current = state()
       const bound = registration
       const next = signature(current)
-      if (bound && next !== published) {
+      if (next !== published) {
         published = next
-        // A failed emit must never change what the gate does to a command.
-        try {
-          await bound.events.emit("changed", current)
-        } catch {
-          // The UIs also poll, so a lost event costs a refresh, not correctness.
+        if (bound) {
+          // A failed emit must never change what the gate does to a command.
+          try {
+            await bound.events.emit("changed", current)
+          } catch {
+            // The UIs also poll, so a lost event costs a refresh, not correctness.
+          }
         }
+        // Tell every session we have seen about the transition, fire and
+        // forget: a notification must never delay a block propagating. The
+        // session whose command caused the transition is already up to date
+        // (its sync ran first) and skips the write.
+        for (const sessionID of [...seen.keys()]) void sync(sessionID)
       }
       return current
     }
@@ -154,9 +233,21 @@ export default {
       try {
         await guard(gate, event.tool, event.input as Args)
       } finally {
+        // This session first, awaited: it is the one that just learned news.
+        // It also records the sessionID for the fan-out above.
+        await sync((event as { sessionID?: string }).sessionID)
         await publish()
       }
     })
+
+    // A prompt is the earliest point of a new turn: a session that was open
+    // across a transition (or whose earlier write failed) is corrected here,
+    // before the model sees the turn.
+    if (canAnnounce) {
+      await session!.hook!("prompt", async (event) => {
+        await sync(event.sessionID)
+      })
+    }
 
     if (!ctx.rpc?.register) return
     registration = await ctx.rpc.register(GateRpc, {
@@ -172,7 +263,6 @@ export default {
         return publish()
       },
     })
-    published = signature(state())
 
     if (!livenessEnabled() || missingConfig().length > 0 || process.env.SYSTEMONE_GATE === "off") return
     // Cheap early warning between commands: an endpoint that dies while nothing

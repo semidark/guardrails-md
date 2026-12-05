@@ -905,3 +905,122 @@ describe("gate health", () => {
     expect(gate.health().state).toBe("unconfigured")
   })
 })
+
+describe("announcement config", () => {
+  it("Given no SYSTEMONE_ANNOUNCE, When asked, Then announcing is on", async () => {
+    const core = await loadCore()
+    expect(core.announceEnabled()).toBe(true)
+  })
+
+  it.each(["0", "false", "no", "NO"])("Given SYSTEMONE_ANNOUNCE=%s, When asked, Then announcing is off", async (raw) => {
+    vi.stubEnv("SYSTEMONE_ANNOUNCE", raw)
+    const core = await loadCore()
+    expect(core.announceEnabled()).toBe(false)
+  })
+
+  it("Given SYSTEMONE_FAIL_OPEN=1 at load, When failOpenEnabled is asked, Then it matches what check() does", async () => {
+    const gate = await makeGate({ SYSTEMONE_FAIL_OPEN: "1" })
+    expect(gate).toBeDefined()
+    const core = await loadCore()
+    expect(core.failOpenEnabled()).toBe(true)
+  })
+
+  it("Given no SYSTEMONE_FAIL_OPEN, When failOpenEnabled is asked, Then it is off", async () => {
+    const core = await loadCore()
+    expect(core.failOpenEnabled()).toBe(false)
+  })
+})
+
+describe("statusLine", () => {
+  const ok = { state: "ok" as const, at: 0 }
+  const error = (detail?: string) => ({ state: "error" as const, detail, at: 0 })
+  const unconfigured = (detail?: string) => ({ state: "unconfigured" as const, detail, at: 0 })
+  const disabled = { state: "disabled" as const, detail: "SYSTEMONE_GATE=off — the gate is inactive for this process", at: 0 }
+
+  it("Given judging and a healthy endpoint, When rendered, Then it says every command is judged", async () => {
+    const { statusLine } = await loadCore()
+    expect(statusLine({ enabled: true, health: ok })).toMatch(
+      /^Guardrails gate: judging every shell command\. A refusal from the gate arrives as a tool error\.$/,
+    )
+  })
+
+  it("Given the human paused the gate, When rendered, Then it says commands are not judged and protected files stay blocked", async () => {
+    const { statusLine } = await loadCore()
+    const line = statusLine({ enabled: false, health: ok })
+    expect(line).toMatch(/PAUSED by your human/)
+    expect(line).toMatch(/NOT judged right now/)
+    expect(line).toMatch(/Protected files stay blocked/)
+  })
+
+  it("Given SYSTEMONE_GATE=off, When rendered, Then it says nothing is enforced and does not claim protected files stay blocked", async () => {
+    const { statusLine } = await loadCore()
+    const line = statusLine({ enabled: true, health: disabled })
+    expect(line).toMatch(/disabled \(SYSTEMONE_GATE=off\)/)
+    expect(line).toMatch(/protected-file checks are inactive/)
+    expect(line).not.toMatch(/stay blocked/)
+  })
+
+  it("Given SYSTEMONE_GATE=off and the switch off too, When rendered, Then the process-wide disable wins", async () => {
+    const { statusLine } = await loadCore()
+    expect(statusLine({ enabled: false, health: disabled })).toMatch(/SYSTEMONE_GATE=off/)
+    expect(statusLine({ enabled: false, health: disabled })).not.toMatch(/PAUSED/)
+  })
+
+  it("Given the human paused while the endpoint is down, When rendered, Then the pause wins — commands run unjudged, not blocked", async () => {
+    const { statusLine } = await loadCore()
+    const line = statusLine({ enabled: false, health: error("endpoint unreachable — ECONNREFUSED") })
+    expect(line).toMatch(/PAUSED by your human/)
+    expect(line).not.toMatch(/fail-closed/)
+  })
+
+  it("Given the human paused while the endpoint is unconfigured, When rendered, Then the pause wins", async () => {
+    const { statusLine } = await loadCore()
+    expect(statusLine({ enabled: false, health: unconfigured("SYSTEMONE_API_KEY missing") })).toMatch(/PAUSED/)
+  })
+
+  it("Given a missing configuration, When rendered, Then it names the missing variables and fail-closed", async () => {
+    const { statusLine } = await loadCore()
+    expect(statusLine({ enabled: true, health: unconfigured("SYSTEMONE_BASE_URL, SYSTEMONE_API_KEY missing") })).toBe(
+      "Guardrails gate: not configured (SYSTEMONE_BASE_URL, SYSTEMONE_API_KEY missing) — every shell command is blocked (fail-closed).",
+    )
+  })
+
+  it("Given an endpoint failure, When rendered, Then the detail is used verbatim without a second prefix", async () => {
+    const { statusLine } = await loadCore()
+    const line = statusLine({ enabled: true, health: error("endpoint unreachable — ECONNREFUSED") })
+    expect(line).toBe(
+      "Guardrails gate: endpoint unreachable — ECONNREFUSED. Shell commands are blocked (fail-closed) — do not retry in a loop; ask your human.",
+    )
+    expect(line.match(/endpoint unreachable/g)).toHaveLength(1)
+  })
+
+  it.each([
+    "authentication failed — check SYSTEMONE_API_KEY",
+    "rate limited — wait a moment and retry",
+    'model "judge" is not loaded at the endpoint',
+  ])("Given the failure %s, When rendered, Then it is stated as-is", async (detail) => {
+    const { statusLine } = await loadCore()
+    expect(statusLine({ enabled: true, health: error(detail) })).toContain(detail)
+  })
+
+  it("Given an endpoint failure without detail, When rendered, Then it falls back to endpoint unreachable", async () => {
+    const { statusLine } = await loadCore()
+    expect(statusLine({ enabled: true, health: error() })).toMatch(/endpoint unreachable\. Shell commands are blocked/)
+  })
+
+  it("Given an endpoint failure and fail-open, When rendered, Then it says commands run unjudged", async () => {
+    const { statusLine } = await loadCore()
+    const line = statusLine({ enabled: true, health: error("endpoint unreachable") }, true)
+    expect(line).toMatch(/Running fail-open/)
+    expect(line).toMatch(/NOT judged right now/)
+    expect(line).toMatch(/Protected files stay blocked/)
+    expect(line).not.toMatch(/fail-closed/)
+  })
+
+  it("Given SYSTEMONE_FAIL_OPEN=1 at load, When rendered without the argument, Then it matches the fail-open behaviour of check()", async () => {
+    const gate = await makeGate({ SYSTEMONE_FAIL_OPEN: "1" })
+    expect(gate).toBeDefined()
+    const core = await loadCore()
+    expect(core.statusLine({ enabled: true, health: error("endpoint unreachable") })).toMatch(/fail-open/)
+  })
+})

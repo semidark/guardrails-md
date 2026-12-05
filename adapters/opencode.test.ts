@@ -493,3 +493,201 @@ describe("opencode 2 adapter: endpoint health", () => {
     })
   })
 })
+
+type PromptHook = (event: { sessionID: string }) => Promise<void>
+type AnnounceToolHook = (event: { tool: string; input: Record<string, unknown>; sessionID?: string }) => Promise<void>
+
+async function setupV2WithAnnounce() {
+  const mod = await import("./opencode.ts")
+  const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
+  const sessionHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
+  const put = vi.fn().mockResolvedValue(undefined)
+  const emit = vi.fn().mockResolvedValue(undefined)
+  const register = vi.fn().mockResolvedValue({ events: { emit }, dispose: async () => {} })
+  await mod.default.setup({
+    location: { directory: dir },
+    tool: { hook: toolHook },
+    rpc: { register },
+    session: { hook: sessionHook, instructions: { entry: { put } } },
+  } as never)
+  return {
+    tool: toolHook.mock.calls[0][1] as AnnounceToolHook,
+    prompt: sessionHook.mock.calls[0]?.[1] as PromptHook | undefined,
+    handlers: register.mock.calls[0][1] as Handlers,
+    sessionHook,
+    put,
+    emit,
+  }
+}
+
+const GATE_KEY = "guardrails-gate"
+
+describe("opencode 2 adapter: agent announcement", () => {
+  it("Given the session API, When setup runs, Then a prompt hook is registered", async () => {
+    const { sessionHook } = await setupV2WithAnnounce()
+    expect(sessionHook).toHaveBeenCalledWith("prompt", expect.any(Function))
+  })
+
+  it("Given a session's first prompt, When it runs, Then the judging line is written under the gate key", async () => {
+    const { prompt, put } = await setupV2WithAnnounce()
+    await prompt({ sessionID: "s1" })
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(put).toHaveBeenCalledWith({
+      sessionID: "s1",
+      key: GATE_KEY,
+      value: expect.stringMatching(/judging every shell command/),
+    })
+  })
+
+  it("Given an unchanged status, When prompts repeat, Then nothing is written again", async () => {
+    const { prompt, put } = await setupV2WithAnnounce()
+    await prompt({ sessionID: "s1" })
+    put.mockClear()
+    await prompt({ sessionID: "s1" })
+    await prompt({ sessionID: "s1" })
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it("Given a session seen on a tool call, When the gate is paused over RPC, Then the fan-out announces the pause without a new prompt", async () => {
+    const { tool, handlers, put } = await setupV2WithAnnounce()
+    await tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })
+    put.mockClear()
+    await handlers.setEnabled({ enabled: false })
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenCalledWith({
+        sessionID: "s1",
+        key: GATE_KEY,
+        value: expect.stringMatching(/PAUSED by your human/),
+      }),
+    )
+  })
+
+  it("Given a paused gate, When a seen session prompts, Then it holds the paused line and prompts add nothing", async () => {
+    const { prompt, handlers, put } = await setupV2WithAnnounce()
+    await prompt({ sessionID: "s1" })
+    await handlers.setEnabled({ enabled: false })
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenLastCalledWith({
+        sessionID: "s1",
+        key: GATE_KEY,
+        value: expect.stringMatching(/PAUSED by your human/),
+      }),
+    )
+    await prompt({ sessionID: "s1" }) // already current: no new write
+    const writes = put.mock.calls.length
+    await handlers.setEnabled({ enabled: true })
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenLastCalledWith({
+        sessionID: "s1",
+        key: GATE_KEY,
+        value: expect.stringMatching(/judging every shell command/),
+      }),
+    )
+    expect(put.mock.calls.length).toBe(writes + 1)
+  })
+
+  it("Given a blocked command on a new session, When the hook throws, Then the session still learns the endpoint failure", async () => {
+    const { tool, put } = await setupV2WithAnnounce()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await expect(tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })).rejects.toThrow(
+      /endpoint unreachable/,
+    )
+    expect(put).toHaveBeenCalledWith({
+      sessionID: "s1",
+      key: GATE_KEY,
+      value: expect.stringMatching(/blocked \(fail-closed\)/),
+    })
+  })
+
+  it("Given fail-open is set, When the endpoint dies during a command, Then the line says commands run unjudged", async () => {
+    vi.stubEnv("SYSTEMONE_FAIL_OPEN", "1")
+    const { tool, put } = await setupV2WithAnnounce()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await expect(tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })).resolves.toBeUndefined()
+    expect(put).toHaveBeenCalledWith({
+      sessionID: "s1",
+      key: GATE_KEY,
+      value: expect.stringMatching(/fail-open[\s\S]*NOT judged/),
+    })
+  })
+
+  it("Given a put that fails, When the prompt hook runs, Then it resolves and the next sync retries", async () => {
+    const { prompt, tool, put } = await setupV2WithAnnounce()
+    put.mockRejectedValueOnce(new Error("instructions api gone"))
+    await expect(prompt({ sessionID: "s1" })).resolves.toBeUndefined()
+    put.mockClear()
+    await prompt({ sessionID: "s1" })
+    expect(put).toHaveBeenCalledTimes(1) // the failed write was retried, not swallowed
+    // Gating is untouched by a failed announcement.
+    await tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })
+    expect(sentRequest(0).url).toBe(`${ENDPOINT}/v1/systemone`)
+    expect(put).toHaveBeenCalledTimes(1) // nothing new to announce
+  })
+
+  it("Given a slow put, When the status changes before it lands, Then the newer line is written after it, never before", async () => {
+    const { prompt, handlers, put } = await setupV2WithAnnounce()
+    let releaseFirst: () => void
+    put.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseFirst = resolve
+        }),
+    )
+    const firstPrompt = prompt({ sessionID: "s1" })
+    // Let the first write actually start before the transition lands, so the
+    // paused transition has to queue behind the hanging put.
+    await vi.waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    await handlers.setEnabled({ enabled: false })
+    releaseFirst!()
+    await firstPrompt
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenLastCalledWith({
+        sessionID: "s1",
+        key: GATE_KEY,
+        value: expect.stringMatching(/PAUSED by your human/),
+      }),
+    )
+    // The judging line landed first, the paused line second: no reordering.
+    const values = put.mock.calls.map((call) => (call[0] as { value: string }).value)
+    expect(values[0]).toMatch(/judging every shell command/)
+    expect(values[1]).toMatch(/PAUSED/)
+  })
+
+  it("Given the seen map is full, When a session is used again, Then it survives eviction and keeps its fan-out", async () => {
+    const { prompt, handlers, put } = await setupV2WithAnnounce()
+    for (let i = 1; i <= 32; i++) await prompt({ sessionID: `s${i}` })
+    await prompt({ sessionID: "s1" }) // refresh: s2 becomes the oldest
+    await prompt({ sessionID: "s33" }) // over the cap: evicts s2, keeps s1
+    put.mockClear()
+    await handlers.setEnabled({ enabled: false })
+    await vi.waitFor(() =>
+      expect(put).toHaveBeenCalledWith({
+        sessionID: "s1",
+        key: GATE_KEY,
+        value: expect.stringMatching(/PAUSED/),
+      }),
+    )
+    expect(put.mock.calls.some((call) => (call[0] as { sessionID: string }).sessionID === "s2")).toBe(false)
+  })
+
+  it("Given SYSTEMONE_ANNOUNCE=0, When setup and a tool call run, Then nothing is announced", async () => {
+    vi.stubEnv("SYSTEMONE_ANNOUNCE", "0")
+    const { tool, sessionHook, put } = await setupV2WithAnnounce()
+    expect(sessionHook).not.toHaveBeenCalled()
+    await tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it("Given a build without the instructions API, When setup runs, Then gating is unaffected", async () => {
+    const mod = await import("./opencode.ts")
+    const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
+    await mod.default.setup({
+      location: { directory: dir },
+      tool: { hook: toolHook },
+      session: { hook: vi.fn(), instructions: {} },
+    } as never)
+    const tool = toolHook.mock.calls[0][1] as AnnounceToolHook
+    await expect(tool({ tool: "shell", input: { command: "ls" }, sessionID: "s1" })).resolves.toBeUndefined()
+    expect(sentRequest(0).url).toBe(`${ENDPOINT}/v1/systemone`)
+  })
+})
