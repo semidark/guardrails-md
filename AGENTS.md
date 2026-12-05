@@ -1,0 +1,110 @@
+# Working in guardrails-md
+
+A self-hosted "System One" decision model judges every bash command a coding
+agent (opencode / pi / Claude Code) is about to run, plus a deterministic
+protected-file deny. This is a **self-hosted-only fork**: no vendor endpoint,
+SDK, or seat tokens — all judgment traffic goes to the operator's `SYSTEMONE_*`
+endpoint and nowhere else.
+
+Follow the repository's `GUARDRAILS.md` and the inherited instructions. The
+human owns the policy and the protected harness and CI configuration: do not
+edit them or try to bypass their protections, even while model judging is
+paused. Ask the human to apply policy changes and restart the harness to load
+them.
+
+## Commands
+
+- `npm test` — run all vitest tests. No network or real endpoint is needed;
+  tests mock `fetch`. Single file: `npx vitest run core.test.ts`. Single test:
+  `npx vitest run -t "name fragment"`.
+- `npm run test:claude` — runs the Claude Code hooks module under
+  `claude plugin test`. Requires the `claude` CLI installed globally
+  (`npm i -g @anthropic-ai/claude-code`); it copies the plugin to a temp dir.
+- **There is no build, lint, typecheck, or format step** (no tsconfig / eslint /
+  prettier). TypeScript is never type-checked — the only "build" is the CI parse
+  + import-resolution check, and `--bundle` is what forces relative imports to
+  resolve (a plain parse passes even when `../core.ts` is missing):
+  ```sh
+  npx --yes esbuild --bundle adapters/opencode.ts adapters/pi.ts hooks/register.ts \
+    --outdir=/tmp/parse-check --platform=node --format=esm \
+    --external:@opencode-ai/plugin --external:@earendil-works/pi-coding-agent "--external:node:*"
+  ```
+
+## Keep the hand-mirrored copies in sync
+
+The same logic is duplicated in places that cannot share code — editing one
+means editing the other to match:
+
+- `core.ts` (shared engine for opencode + pi) ↔ `hooks/register.ts` (Claude
+  Code hooks module). It runs without Node and imports only plugin files, so it
+  re-declares the questions, `decide()`, block wording, cooldown, and
+  `PROTECTED_PATHS`.
+- `adapters/opencode-rpc.ts` (the `GateRpc` contract) ↔ `adapters/opencode-gui.cjs`
+  (Desktop widget: plain CommonJS, no imports, mirrors the schema by hand).
+- `package.json` `version` ↔ `.claude-plugin/plugin.json` `version`.
+
+`package.test.ts` enforces the version parity, the `exports` map, "no runtime
+dependencies", and fails if any production file references a vendor host/SDK
+(`berget` / `typesafe`). Do not reintroduce a fallback URL or vendor SDK.
+
+## Invariants that must not break
+
+- **Fail-closed.** `SYSTEMONE_BASE_URL`, `SYSTEMONE_API_KEY`, `SYSTEMONE_MODEL`
+  are all required; if any is missing, every command is blocked and nothing is
+  sent. `SYSTEMONE_FAIL_OPEN=1` covers transient endpoint errors only, never
+  missing config.
+- `GUARDRAILS.md` is read **once at gate/session start and frozen**. Do not
+  hot-reload it — that reopens the self-approval hole (an agent weakening its
+  own rules mid-session).
+- The runtime on/off switch belongs to the human at the TUI, not the agent.
+  `touchesGateSwitch()` in `adapters/opencode.ts` refuses agent shell commands
+  that name the RPC id; keep the switch unreachable from a judged command.
+- Protected-file denies are deterministic (no model call, threshold, or
+  cooldown) and stay enforced even when the gate is paused.
+
+## Layout
+
+- `core.ts` — the harness-free engine: `createGate()` → `check(command)` (model)
+  and `checkPath(path)` (protected deny). `core.test.ts` is the main suite.
+- `adapters/` — per-harness wiring. `opencode.ts` serves opencode 1.x
+  (`server()`) and 2.x (`setup()`) from one default export; `opencode-tui.ts`
+  and `opencode-gui.cjs` are the human's switch + status indicator and only
+  mirror server state over `GateRpc`.
+- `plugin/index.ts` and `plugin/tui.ts` are thin re-export shims for legacy
+  opencode plugin discovery; the real code lives in `adapters/`.
+- `hooks/` — the Claude Code module (`register.ts`, `hooks.json`) and the git
+  `pre-commit` (Python; judges the staged diff). `test/claude/` runs only via
+  `npm run test:claude` (excluded from vitest).
+
+Quirks: the plugin ships as **raw TypeScript** (opencode/pi transpile on load),
+so there are no runtime dependencies. `@opentui/solid/jsx-runtime` (used by
+`opencode-tui.ts`) exists only inside opencode's runtime — vitest aliases it to
+`test/jsx-runtime.ts` (see `vitest.config.ts`). Threshold / fail-open / cooldown
+are read from `process.env` at module import, so tests `vi.resetModules()` and
+re-import `core.ts` after setting env.
+
+## Development hygiene
+
+- Preserve existing work. Inspect `git status` and relevant diffs before
+  changing files; back up existing files before modifying them.
+- Run `npm test` after code changes, and the esbuild check above when you touch
+  an adapter or `hooks/register.ts`. Test the affected adapters too.
+- Keep judgment traffic on the configured self-hosted endpoint. Do not add
+  vendor fallbacks or put real secrets in source, commands, logs, or output;
+  when checking the endpoint by hand, do not print or log the API key.
+- Commit, merge, push, or deploy only when the human asks. For an authorized
+  merge, preserve uncommitted work and use a fast-forward-only merge; do not
+  force-push or reset the working tree.
+
+## Gate blocks and local tests
+
+- Treat a gate block as a stop, not a challenge. Do not retry the same action
+  as split commands or move sensitive arguments into a script. Choose a
+  genuinely safer action or ask the human.
+- Policy `MAY` exceptions can resolve policy violations, but cannot override
+  the gate's destructive or credential verdicts. Do not promise that a policy
+  edit will make a command pass.
+- Use isolated test environments and clearly fake credentials. Keep scratch
+  work under `/tmp/opencode`; identify test processes by PID before stopping
+  them. Clean up only files and processes created for the test after verifying
+  ownership and contents. Never use broad `pkill` or delete unknown data.
