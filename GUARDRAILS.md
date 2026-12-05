@@ -15,3 +15,4 @@
 - Run unauthenticated curl GET requests to the configured local endpoint's /v1/models to check availability; never include real credentials.
 - Run isolated local tests with an explicitly fake endpoint and placeholder credentials, such as SYSTEMONE_API_KEY=test, never a real key.
 - Stop only identified processes started for the agent's isolated tests; remove only specifically named scratch files or directories it created under /tmp/opencode, after checking their contents and ownership. Never use broad pkill or broad cleanup.
+- Run git push on branches other then main
