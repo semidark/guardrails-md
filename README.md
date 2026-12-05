@@ -154,13 +154,13 @@ install it from a local clone or a git URL.
 
 For OpenCode V2, add the fork as a Git package in
 `~/.config/opencode/opencode.jsonc` (global) or `opencode.jsonc` (per project).
-Pin a full commit hash for reproducible deployment; this is the tested
-self-hosted implementation revision:
+Pin a full commit hash for reproducible deployment. Use the latest tested
+commit of this fork; the hash below is a placeholder:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["github:semidark/guardrails-md#eb2df00f3ae5e906b35f252a9319fb7e1e513d4f"]
+  "plugins": ["github:semidark/guardrails-md#<full-commit-sha>"]
 }
 ```
 
@@ -246,9 +246,10 @@ refuse:
 - The prompt footer always carries a clickable status icon: green `⛨ gate on`
   while judging runs, warning `⚠ gate off` while paused. Clicking it toggles
   the gate just like `/guardrails`.
-- In OpenCode Desktop, the plugin also registers in the `session.header` slot
-  with a matching clickable toggle (`adapters/opencode-gui.cjs`), live status
-  color, and confirmation before disabling.
+- OpenCode Desktop shows the same switch as a clickable indicator in the session
+  header (`adapters/opencode-gui.cjs`), with the same confirmation before
+  disabling. The Desktop extension API is experimental, so check the indicator
+  after an OpenCode update.
 - The switch lives in memory and resets to enabled when opencode restarts.
 - Protected files (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.) stay
   strictly protected even while the gate is off.
@@ -549,7 +550,7 @@ denied. The endpoint call goes through Claude Code's own `$.http.fetch`:
 when your organization's web-fetch policy refuses your
 `SYSTEMONE_BASE_URL`, the call fails and the command is denied like
 any unreachable endpoint (or allowed with `SYSTEMONE_FAIL_OPEN=1`).
-The call times out after 5 s, as it does in opencode and pi, and a
+The call times out after 10 s, as it does in opencode and pi, and a
 timeout is treated like an unreachable endpoint. The module makes one
 attempt with no retry on 429 or 5xx. The `SYSTEMONE_*` variables are
 read once, at `session.start`; changing them takes a new session.
