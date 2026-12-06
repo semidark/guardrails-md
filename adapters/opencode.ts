@@ -370,8 +370,9 @@ export default {
       const started = Date.now()
       const budget = approvalTimeoutMs()
       // The form id is ours, not the server's: the reply listener below filters
-      // on it from the first event, before create() has even returned.
-      const formID = randomUUID()
+      // on it from the first event, before create() has even returned. The
+      // "frm_" prefix is the server's schema — a bare uuid is rejected.
+      const formID = `frm_${randomUUID()}`
       const controller = new AbortController()
       let answered = false
       let allowed = false

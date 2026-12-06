@@ -908,7 +908,7 @@ describe("opencode 2 adapter: human approval", () => {
     expect(input.fields[0].description).toContain(POLICY_COMMAND)
     expect(input.fields[0].description).toMatch(/guardrails_violation=0\.90/)
     expect(input.fields[0].options.map((o: { value: string }) => o.value)).toEqual(["allow", "reject"])
-    expect(input.id).toBeTruthy()
+    expect(input.id).toMatch(/^frm_/)
     stream.reply(formId(create), "allow")
     await expect(call).resolves.toBeUndefined()
   })
