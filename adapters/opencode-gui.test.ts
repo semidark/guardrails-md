@@ -191,7 +191,7 @@ describe("Desktop GUI adapter (opencode-gui.cjs)", () => {
     await h.flush()
 
     expect(h.button.textContent).toBe("⚠ gate off")
-    expect(h.button.title).toContain("unjudged")
+    expect(h.button.title).toContain("Nothing is judged")
     expect(h.toastMock).toHaveBeenCalledWith(
       expect.objectContaining({
         // ToastOptions has no warning tone: default, success, error, loading.
@@ -305,7 +305,7 @@ describe("Desktop GUI endpoint health", () => {
     expect(h.button.textContent).toBe("⊘ gate: no server")
   })
 
-  it("re-checks instead of toggling when the endpoint is down", async () => {
+  it("turns the gate off when the endpoint is down — the human always has a way out", async () => {
     const h = createHost()
     h.statusCalls[0].resolve({ enabled: true, health: down })
     await h.flush()
@@ -313,13 +313,23 @@ describe("Desktop GUI endpoint health", () => {
     h.button.onclick()
     await h.flush()
 
-    expect(h.checkCalls).toHaveLength(1)
-    expect(h.setEnabledCalls).toHaveLength(0)
-    expect(h.confirmMock).not.toHaveBeenCalled()
+    expect(h.checkCalls).toHaveLength(0)
+    expect(h.confirmMock).toHaveBeenCalledTimes(1)
+    expect(h.setEnabledCalls).toHaveLength(1)
+    expect(h.setEnabledCalls[0].input).toEqual({ enabled: false })
 
-    h.checkCalls[0].resolve({ enabled: true, health: { state: "ok", at: Date.now() } })
+    h.setEnabledCalls[0].resolve({ enabled: false, health: down })
     await h.flush()
-    expect(h.button.textContent).toBe("⛨ gate on")
+    expect(h.button.textContent).toBe("⚠ gate off")
+  })
+
+  it("shows the human's choice over the endpoint's fault", async () => {
+    const h = createHost()
+    h.statusCalls[0].resolve({ enabled: false, health: down })
+    await h.flush()
+    expect(h.button.textContent).toBe("⚠ gate off")
+    expect(h.button.style.color).toContain("warning")
+    expect(h.button.title).toContain("endpoint unreachable")
   })
 
   it("mirrors health that arrives on a changed event", async () => {

@@ -177,6 +177,19 @@ describe("checkPath", () => {
     expect(gate.checkPath(join(dir, "guardrails.md"))).toBeNull()
   })
 
+  it("Given the human turned the gate off, When checkPath is called, Then nothing is protected either", async () => {
+    const gate = await makeGate()
+    expect(gate.checkPath(join(dir, "guardrails.md"))).not.toBeNull()
+    gate.setEnabled(false)
+    expect(gate.checkPath(join(dir, "guardrails.md"))).toBeNull()
+  })
+
+  it("Given the gate is off and the endpoint is not configured, When checkPath is called, Then nothing is protected", async () => {
+    const gate = await makeGate({ SYSTEMONE_BASE_URL: undefined, SYSTEMONE_API_KEY: undefined, SYSTEMONE_MODEL: undefined })
+    gate.setEnabled(false)
+    expect(gate.checkPath(join(dir, "guardrails.md"))).toBeNull()
+  })
+
   it("Given an empty path, When checked, Then nothing is protected", async () => {
     const gate = await makeGate()
     expect(gate.checkPath("")).toBeNull()
@@ -761,10 +774,115 @@ describe("runtime switch", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it("Given the switch is off, When a protected path is checked, Then it is still refused", async () => {
+  it("Given the switch is off, When a protected path is checked, Then the human's off disables that refusal too", async () => {
     const gate = await makeGate()
     gate.setEnabled(false)
-    expect(gate.checkPath(join(dir, "GUARDRAILS.md"))).not.toBeNull()
+    expect(gate.checkPath(join(dir, "GUARDRAILS.md"))).toBeNull()
+  })
+})
+
+describe("approvable: what a human may wave through", () => {
+  const verdict = (over: Partial<Record<"destructive" | "credentials" | "guardrails_violation" | "policy_exception", number>>) => ({
+    answers: {
+      destructive: { noul: over.destructive ?? 0.01 },
+      credentials: { noul: over.credentials ?? 0 },
+      guardrails_violation: { noul: over.guardrails_violation ?? 0.01 },
+      policy_exception: { noul: over.policy_exception ?? 0.01 },
+    },
+  })
+
+  it("Given a pure policy block, When checked, Then it is approvable and says so", async () => {
+    seedGuardrails("# rules\n## The agent MUST NOT\n- install packages globally")
+    mockAnswers(verdict({ guardrails_violation: 0.9 }))
+    const gate = await makeGate()
+    await expect(gate.check("npm install -g typescript")).resolves.toMatchObject({
+      kind: "guardrails_violation",
+      score: 0.9,
+      approvable: true,
+    })
+  })
+
+  it.each([
+    ["destructive", { destructive: 0.95 }],
+    ["credentials", { credentials: 0.95 }],
+    ["policy and destructive", { guardrails_violation: 0.9, destructive: 0.95 }],
+    ["policy and credentials", { guardrails_violation: 0.9, credentials: 0.95 }],
+  ])("Given a %s verdict, When checked, Then no human approval is offered", async (_name, over) => {
+    seedGuardrails("# rules\n## The agent MUST NOT\n- install packages globally")
+    mockAnswers(verdict(over))
+    const gate = await makeGate()
+    await expect(gate.check("x")).resolves.toMatchObject({ approvable: false })
+  })
+
+  it("Given a named exception that clears the policy block, When checked, Then there is nothing to approve", async () => {
+    seedGuardrails("# rules\n## The agent MUST NOT\n- install packages globally\n## The agent MAY\n- npm install -g typescript")
+    mockAnswers(verdict({ guardrails_violation: 0.9, policy_exception: 0.93 }))
+    const gate = await makeGate()
+    await expect(gate.check("npm install -g typescript")).resolves.toBeNull()
+  })
+
+  it("Given a deterministic deny, When checked, Then it carries no approval metadata", async () => {
+    const gate = await makeGate()
+    const block = gate.checkPath(join(dir, "GUARDRAILS.md"))
+    expect(block?.reason).toMatch(/protected file/)
+    // Nothing for a harness to act on: no kind, no score, and above all no
+    // approvable flag — a protected path is not the human's to wave through.
+    expect(Object.keys(block!)).toEqual(["reason"])
+  })
+})
+
+describe("noteHumanDecision", () => {
+  it("Given a block armed the backoff, When the human approves, Then the next command is judged again", async () => {
+    vi.useFakeTimers()
+    mockAnswers(blockDestructive)
+    const gate = await makeGate({ SYSTEMONE_COOLDOWN: "1", SYSTEMONE_LOG: "1" })
+    await expect(gate.check("a")).resolves.toMatchObject({ reason: /destructive/ })
+    await expect(gate.check("b")).resolves.toMatchObject({ reason: /cooling down/ })
+    gate.noteHumanDecision("a", true)
+    await expect(gate.check("b")).resolves.toMatchObject({ reason: /destructive/ })
+    const lines = readFileSync(join(home, ".cache", "opencode", "systemone-gate.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+    expect(lines).toContainEqual(expect.objectContaining({ command: "a", decision: "approved-by-human" }))
+    vi.useRealTimers()
+  })
+
+  it("Given a block armed the backoff, When the human rejects, Then the backoff stands and the log says rejected", async () => {
+    vi.useFakeTimers()
+    mockAnswers(blockDestructive)
+    const gate = await makeGate({ SYSTEMONE_COOLDOWN: "1", SYSTEMONE_LOG: "1" })
+    await expect(gate.check("a")).resolves.toMatchObject({ reason: /destructive/ })
+    gate.noteHumanDecision("a", false)
+    await expect(gate.check("b")).resolves.toMatchObject({ reason: /cooling down/ })
+    const lines = readFileSync(join(home, ".cache", "opencode", "systemone-gate.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+    expect(lines.at(-1)).toMatchObject({ command: "a", decision: "rejected-by-human" })
+    vi.useRealTimers()
+  })
+})
+
+describe("approval config", () => {
+  it("Given no approval env, When asked, Then approval is on with a bounded wait", async () => {
+    const { approvalEnabled, approvalTimeoutMs } = await loadCore()
+    expect(approvalEnabled()).toBe(true)
+    expect(approvalTimeoutMs()).toBe(120_000)
+  })
+
+  it("Given SYSTEMONE_APPROVE=0, When asked, Then approval is off", async () => {
+    process.env.SYSTEMONE_APPROVE = "0"
+    const { approvalEnabled } = await loadCore()
+    expect(approvalEnabled()).toBe(false)
+  })
+
+  it("Given SYSTEMONE_APPROVE_MS, When asked, Then a sane timeout wins and a tiny one does not", async () => {
+    process.env.SYSTEMONE_APPROVE_MS = "30000"
+    const { approvalTimeoutMs } = await loadCore()
+    expect(approvalTimeoutMs()).toBe(30_000)
+    process.env.SYSTEMONE_APPROVE_MS = "10"
+    expect(approvalTimeoutMs()).toBe(120_000)
   })
 })
 
@@ -944,12 +1062,12 @@ describe("statusLine", () => {
     )
   })
 
-  it("Given the human paused the gate, When rendered, Then it says commands are not judged and protected files stay blocked", async () => {
+  it("Given the human turned the gate off, When rendered, Then it says nothing is judged and protected-file checks are inactive", async () => {
     const { statusLine } = await loadCore()
     const line = statusLine({ enabled: false, health: ok })
-    expect(line).toMatch(/PAUSED by your human/)
-    expect(line).toMatch(/NOT judged right now/)
-    expect(line).toMatch(/Protected files stay blocked/)
+    expect(line).toMatch(/OFF — you turned it off/)
+    expect(line).toMatch(/Shell commands and protected-file checks are inactive/)
+    expect(line).not.toMatch(/PAUSED/)
   })
 
   it("Given SYSTEMONE_GATE=off, When rendered, Then it says nothing is enforced and does not claim protected files stay blocked", async () => {
@@ -963,19 +1081,19 @@ describe("statusLine", () => {
   it("Given SYSTEMONE_GATE=off and the switch off too, When rendered, Then the process-wide disable wins", async () => {
     const { statusLine } = await loadCore()
     expect(statusLine({ enabled: false, health: disabled })).toMatch(/SYSTEMONE_GATE=off/)
-    expect(statusLine({ enabled: false, health: disabled })).not.toMatch(/PAUSED/)
+    expect(statusLine({ enabled: false, health: disabled })).not.toMatch(/you turned it off/)
   })
 
-  it("Given the human paused while the endpoint is down, When rendered, Then the pause wins — commands run unjudged, not blocked", async () => {
+  it("Given the human turned the gate off while the endpoint is down, When rendered, Then the choice wins — commands run unjudged, not blocked", async () => {
     const { statusLine } = await loadCore()
     const line = statusLine({ enabled: false, health: error("endpoint unreachable — ECONNREFUSED") })
-    expect(line).toMatch(/PAUSED by your human/)
+    expect(line).toMatch(/OFF — you turned it off/)
     expect(line).not.toMatch(/fail-closed/)
   })
 
-  it("Given the human paused while the endpoint is unconfigured, When rendered, Then the pause wins", async () => {
+  it("Given the human turned the gate off while the endpoint is unconfigured, When rendered, Then the choice wins", async () => {
     const { statusLine } = await loadCore()
-    expect(statusLine({ enabled: false, health: unconfigured("SYSTEMONE_API_KEY missing") })).toMatch(/PAUSED/)
+    expect(statusLine({ enabled: false, health: unconfigured("SYSTEMONE_API_KEY missing") })).toMatch(/OFF — you turned it off/)
   })
 
   it("Given a missing configuration, When rendered, Then it names the missing variables and fail-closed", async () => {

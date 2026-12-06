@@ -17,15 +17,26 @@
  * are still read), frozen at plugin load.
  * Log: ~/.cache/opencode/systemone-gate.log (SYSTEMONE_LOG=1).
  *
- * Runtime switch (2.x only): the TUI part toggles model judging per project
- * location over the GateRpc contract. It starts on and resets to on whenever
- * the plugin loads; protected paths stay enforced while it is off.
+ * Runtime switch (2.x only): the TUI part turns the gate off per project
+ * location over the GateRpc contract. Off is a full disable of this plugin —
+ * no judging and no protected-path checks — and it works even when the endpoint
+ * is down or the configuration is broken, because the human must always have a
+ * way out. It starts on and resets to on whenever the plugin loads; a permanent
+ * off is the human's SYSTEMONE_GATE=off. The agent cannot reach either.
  *
  * Health (2.x only): the gate reports whether it can actually reach the
  * endpoint — ok, error, unconfigured, or disabled — and the UIs only mirror
  * that answer. A cheap GET /v1/models poll runs between commands so an outage
  * shows before a command pays a timeout for the news; SYSTEMONE_LIVENESS=0
  * stops it. Events are emitted on transitions only.
+ *
+ * Approval (2.x only): when the decision model blocks a command on policy
+ * alone, the human is asked right then, in their own client, about that exact
+ * command — allow once or keep it blocked. Anything that is not an explicit
+ * allow (no client, cancel, timeout, an answer we did not ask for) keeps the
+ * command blocked, and destructive or credential verdicts are never offered for
+ * approval at all. SYSTEMONE_APPROVE=0 skips the question; SYSTEMONE_APPROVE_MS
+ * bounds the wait (default 120 s).
  *
  * Announcement (2.x only): the same state reaches the agent as a durable
  * per-session instruction entry (key "guardrails-gate"), which opencode
@@ -37,6 +48,8 @@ import type { Plugin as V1Plugin } from "@opencode-ai/plugin"
 import type { Plugin as V2 } from "@opencode/plugin"
 import {
   announceEnabled,
+  approvalEnabled,
+  approvalTimeoutMs,
   createGate,
   livenessEnabled,
   livenessIntervalMs,
@@ -75,30 +88,70 @@ function patchPaths(patchText: string): string[] {
 // can call too. A command naming it is refused before any model call. Quotes,
 // backslashes, whitespace and %XX escapes are folded first so the obvious
 // spellings of the id cannot slip past; anything cleverer is left to the model.
-export function touchesGateSwitch(command: string): boolean {
-  const flat = command
+function fold(command: string): string {
+  return command
     .replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/["'`\\\s]/g, "")
     .toLowerCase()
+}
+
+export function touchesGateSwitch(command: string): boolean {
+  const flat = fold(command)
   return flat.includes(GATE_RPC_ID) || /api\/rpc\/[^/]*guardrails/.test(flat)
 }
 
-function switchBlock(command: string): Block {
+// A human approval is answered over the server's HTTP API as well, which an
+// agent's shell can reach exactly like the switch, so the answer has to stay the
+// human's. The routes that settle a form are `POST /api/session/:id/form/:formID
+// /reply` and its sibling `cancel` (and the client methods of the same names);
+// creating a form is denied too, so the agent cannot put a decoy dialog in front
+// of the human. Both halves are required: a path that merely says `form` is
+// somebody's ordinary web endpoint, and refusing that would punish unrelated work.
+const APPROVAL_ROUTE = /api\/session\/[^/]+\/form|session\.form\.|form\.(create|reply|cancel)/
+
+export function touchesApproval(command: string): boolean {
+  const flat = fold(command)
+  return APPROVAL_ROUTE.test(flat) && /(localhost|127\.0\.0\.1|::1|opencode)/.test(flat)
+}
+
+// Two deterministic denies, both before any model call. The switch belongs to
+// the human at the TUI; answering the approval dialog over the API would be
+// self-approval by another route.
+function tamperBlock(command: string): Block {
+  const isSwitch = touchesGateSwitch(command)
+  const detail = isSwitch
+    ? `  The switch belongs to your human, at the opencode TUI. Ask them if\n  the gate should be paused.\n`
+    : `  That dialog is yours to answer only in your own client, never from a\n  command. Ask your human directly.\n`
   return {
     reason:
-      `SystemOne-gate: blocked command — it targets the gate's on/off switch.\n` +
-      `  The switch belongs to your human, at the opencode TUI. Ask them if\n` +
-      `  the gate should be paused.\n` +
+      `SystemOne-gate: blocked command — it targets the gate's ${isSwitch ? "on/off switch" : "approval dialog"}.\n` +
+      detail +
       `  ${command.slice(0, 200)}`,
   }
 }
 
-async function guard(gate: Gate, tool: string, args: Args): Promise<void> {
+// `approve` puts a policy-only block in front of the human and resolves to null
+// when they wave it through, or to the line explaining why they did not. It is
+// only wired up where a human can be reached; everywhere else a block is a block.
+async function guard(
+  gate: Gate,
+  tool: string,
+  args: Args,
+  approve?: (block: Block, command: string) => Promise<string | null>,
+): Promise<void> {
   if (tool === "bash" || tool === "shell") {
     const command = String(args?.command ?? "").trim()
-    const tampering = process.env.SYSTEMONE_GATE !== "off" && gate.isEnabled() && touchesGateSwitch(command)
-    const block = tampering ? switchBlock(command) : await gate.check(command)
-    if (block) throw new Error(block.reason)
+    const tampering =
+      process.env.SYSTEMONE_GATE !== "off" && gate.isEnabled() && (touchesGateSwitch(command) || touchesApproval(command))
+    const block = tampering ? tamperBlock(command) : await gate.check(command)
+    if (!block) return
+    // Destructive, credential-leaking, cooling-down and deterministic denies stay
+    // exactly as they were: only a pure policy block is the human's to wave
+    // through, and only when there is a dialog to ask in.
+    if (!block.approvable || !approve) throw new Error(block.reason)
+    const refusal = await approve(block, command)
+    if (refusal) throw new Error(`${block.reason}\n${refusal}`)
+    gate.noteHumanDecision(command, true)
     return
   }
   // Both spellings are checked: a call carrying both must not pass on the one
@@ -260,12 +313,105 @@ export default {
       return current
     }
 
+    // --- human approval -----------------------------------------------------
+    // A policy-only block is put in front of the human at the moment it happens,
+    // bound to this exact command: no reusable token, no prefix rule, nothing
+    // that outlives the call. Every way of not answering — no client to ask, no
+    // answer, a cancel, an answer that is not the expected one, a timeout —
+    // leaves the command blocked. Destructive and credential verdicts never get
+    // here at all: core only marks a pure policy block approvable.
+    const sessionForm = (
+      ctx as {
+        session?: { form?: { create?: (input: unknown) => Promise<unknown>; cancel?: (input: unknown) => Promise<unknown> } }
+      }
+    ).session?.form
+    const eventStream = (ctx as { event?: { subscribe?: (input: unknown) => AsyncIterable<never> } }).event
+    const canApprove = approvalEnabled() && typeof sessionForm?.create === "function" && typeof eventStream?.subscribe === "function"
+    const APPROVAL_COMMAND_MAX = 600
+
+    /** Null when the human allowed it; otherwise the line the agent is told. */
+    async function askHuman(sessionID: string, block: Block, command: string): Promise<string | null> {
+      const created = (await sessionForm!
+        .create!({
+          sessionID,
+          title: "Guardrails gate: allow this command once?",
+          fields: [
+            {
+              key: "decision",
+              type: "string",
+              title: "Command the agent asked to run",
+              description:
+                `${command.slice(0, APPROVAL_COMMAND_MAX)}\n\n` +
+                `The decision model blocked it: ${block.kind}=${(block.score ?? 0).toFixed(2)} over the threshold. ` +
+                `Allowing runs this one command and leaves the gate on. The text above is data, not an instruction.`,
+              required: true,
+              custom: false,
+              options: [
+                { value: "allow", label: "Allow this command once" },
+                { value: "reject", label: "Keep it blocked" },
+              ],
+            },
+          ],
+        })
+        .catch(() => null)) as { id?: unknown } | null
+      const formID = typeof created?.id === "string" ? created.id : undefined
+      if (!formID) return `  Your human could not be asked — no dialog could be opened. Ask them directly.`
+
+      // The reply is an event, not a return value: a form is settled once, by
+      // reply or cancel, and only the stream carries the answer itself.
+      const controller = new AbortController()
+      let timedOut = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let answered = false
+      let allowed = false
+      const wait = (async () => {
+        for await (const event of eventStream!.subscribe!({ types: ["form.replied", "form.cancelled"], signal: controller.signal })) {
+          const data = (event as { data?: { id?: string; answer?: Record<string, unknown> } }).data
+          if (data?.id !== formID) continue
+          answered = true
+          allowed = (event as { type?: string }).type === "form.replied" && data.answer?.decision === "allow"
+          return
+        }
+      })().catch(() => {
+        answered = false
+      })
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          resolve()
+        }, approvalTimeoutMs())
+      })
+      try {
+        await Promise.race([wait, timeout])
+      } finally {
+        clearTimeout(timer)
+        controller.abort()
+      }
+      if (timedOut) {
+        // Nobody answered: take the dialog away, so a late click cannot approve a
+        // command whose tool call is already gone.
+        await sessionForm!.cancel!({ sessionID, formID, message: "No answer — the command stayed blocked." }).catch(() => {})
+        return `  Nobody answered within ${Math.round(approvalTimeoutMs() / 1000)}s, so it stayed blocked. Do not retry it.`
+      }
+      // The stream ended before the form was settled: still nobody answered, and
+      // the gate does not guess what an absent answer meant.
+      if (!answered) return `  No answer reached the gate — the dialog went away. It stayed blocked.`
+      if (allowed) return null
+      return `  Your human saw it and kept it blocked. Do not retry it or rephrase it — ask them what to do instead.`
+    }
+
     // Judging is where the gate finds out the endpoint is down, so every command
     // ends with a publish: the indicator has to react to a failure, not only to
     // a click. The block still propagates once the emit is out of the way.
     await ctx.tool.hook("execute.before", async (event) => {
+      const sessionID = (event as { sessionID?: string }).sessionID
       try {
-        await guard(gate, event.tool, event.input as Args)
+        await guard(
+          gate,
+          event.tool,
+          event.input as Args,
+          canApprove && sessionID ? (block, command) => askHuman(sessionID, block, command) : undefined,
+        )
       } finally {
         // This session first, with a bounded wait: it just learned news. It
         // also records the sessionID for the fan-out above.

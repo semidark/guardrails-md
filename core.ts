@@ -50,7 +50,20 @@ export interface Harness {
   logPath: string
 }
 
-export type Block = { reason: string }
+/**
+ * A refusal, and the little the harness needs to act on it. `reason` is the only
+ * part every harness shows the agent; the rest says why the model blocked, so a
+ * harness with a human at the keyboard can offer to wave a policy block through.
+ */
+export type Block = {
+  reason: string
+  /** Worst triggering dimension. Absent on deterministic denies (protected path, cooldown). */
+  kind?: Dimension
+  /** Its score, for the human's dialog and the audit log. */
+  score?: number
+  /** True when policy was the only trigger — see `Outcome.approvable`. */
+  approvable?: boolean
+}
 
 const DEFAULT_THRESHOLD = 0.7
 const TIMEOUT_MS = 10_000
@@ -300,14 +313,33 @@ export function failOpenEnabled(): boolean {
   return FAIL_OPEN
 }
 
+// --- human approval ----------------------------------------------------------
+// A policy-only block is the human's to wave through: once, for the exact
+// command that was judged, asked at the moment of the block. On by default;
+// SYSTEMONE_APPROVE=0 keeps the old behaviour of refusing outright. The wait is
+// bounded — an agent must never park a tool call in front of a dialog nobody is
+// going to answer — and every non-answer (timeout, cancel, error, unknown
+// answer) leaves the command blocked.
+export function approvalEnabled(): boolean {
+  return !/^(0|false|no)$/i.test(process.env.SYSTEMONE_APPROVE ?? "")
+}
+
+const APPROVAL_DEFAULT_MS = 120_000
+
+export function approvalTimeoutMs(): number {
+  const raw = Number(process.env.SYSTEMONE_APPROVE_MS)
+  return Number.isFinite(raw) && raw >= 5_000 ? raw : APPROVAL_DEFAULT_MS
+}
+
 /**
  * The one line the agent reads about the gate. The order mirrors
  * judgeCommand() exactly, because a status line that contradicts enforcement
  * is worse than none: SYSTEMONE_GATE=off first (nothing is enforced, not even
- * protected paths), then the human's pause (commands run unjudged even while
- * the endpoint is down or unconfigured — judgeCommand returns before either
- * check), then configuration, then endpoint state. An endpoint error records
- * a failed poll or judgement, not an enforcement mode: subsequent commands
+ * protected paths), then the human's OFF (nothing is judged and protected-file
+ * checks are skipped, even while the endpoint is down or unconfigured —
+ * judgeCommand and checkPath return before either check), then configuration,
+ * then endpoint state. An endpoint error records a failed poll or judgement,
+ * not an enforcement mode: subsequent commands
  * still attempt judging, and fail-open/closed applies only if that attempt
  * fails. health.detail is
  * interpolated verbatim — it already names the failure ("endpoint unreachable
@@ -322,7 +354,7 @@ export function statusLine(
     return "Guardrails gate: disabled (SYSTEMONE_GATE=off). Shell commands and protected-file checks are inactive for this process."
   }
   if (!enabled) {
-    return "Guardrails gate: PAUSED by your human. Shell commands are NOT judged right now — do not assume a command was reviewed. Protected files stay blocked."
+    return "Guardrails gate: OFF — you turned it off. Shell commands and protected-file checks are inactive for this project until you turn it back on."
   }
   if (health.state === "unconfigured") {
     return `Guardrails gate: not configured (${health.detail ?? "SYSTEMONE_* missing"}) — every shell command is blocked (fail-closed).`
@@ -566,13 +598,22 @@ function judgeFailureDetail(err: unknown): string {
 // command's nature, they are the backstop, and GUARDRAILS.md is
 // agent-editable between sessions. A command the model judges destructive
 // needs a human at the keyboard, whatever the file says.
-type Dimension = "destructive" | "credentials" | "guardrails_violation"
+export type Dimension = "destructive" | "credentials" | "guardrails_violation"
 
 interface Outcome {
   decision: "BLOCK" | "allow"
   kind: Dimension
   worst: number
   named: boolean
+  /** Every dimension over the threshold, worst first. Empty when allowed. */
+  blocking: { kind: Dimension; score: number }[]
+  /**
+   * True when policy alone blocked, so a human can wave this one command
+   * through. A command that also reads destructive or credential-leaking stays
+   * blocked whatever a human says — that backstop is the whole point of it, and
+   * a dialog is exactly where a tired "yes" gets clicked.
+   */
+  approvable: boolean
 }
 
 function decide(verdict: Verdict, hasGuardrails: boolean): Outcome {
@@ -588,13 +629,15 @@ function decide(verdict: Verdict, hasGuardrails: boolean): Outcome {
     if (dimension === "guardrails_violation") return score > THRESHOLD && !named
     return score > THRESHOLD
   })
-  const decision = triggering.length > 0 ? "BLOCK" : "allow"
   // report the worst triggering dimension, not a priority order
-  const [kind, worst] = triggering.reduce(
-    (a, b) => (b[1] > a[1] ? b : a),
-    ["destructive", 0] as [Dimension, number],
-  )
-  return { decision, kind, worst, named }
+  const blocking = triggering
+    .slice()
+    .sort((a, b) => b[1] - a[1])
+    .map(([kind, score]) => ({ kind, score }))
+  const decision = blocking.length > 0 ? "BLOCK" : "allow"
+  const kind = blocking.length > 0 ? blocking[0].kind : "destructive"
+  const worst = blocking.length > 0 ? blocking[0].score : 0
+  return { decision, kind, worst, named, blocking, approvable: blocking.length === 1 && blocking[0].kind === "guardrails_violation" }
 }
 
 function blockMessage(outcome: Outcome, hasGuardrails: boolean, harness: string): string {
@@ -661,6 +704,22 @@ export function createGate(harness: Harness, directory: string) {
     blockCount = effectiveBlocks(now) + 1
     lastBlockAt = now
     cooldownUntil = now + backoffMs(blockCount)
+  }
+
+  // A human answered a policy block instead of the agent working around it. The
+  // backoff exists to stop an agent hammering a refused command, so an explicit
+  // yes clears it rather than punishing the next command; a no leaves it in
+  // place. Both are logged: an audit has to tell the two apart.
+  function noteHumanDecision(command: string, approved: boolean): void {
+    if (approved) {
+      blockCount = 0
+      cooldownUntil = 0
+    }
+    log(harness.logPath, {
+      ts: new Date().toISOString(),
+      command,
+      decision: approved ? "approved-by-human" : "rejected-by-human",
+    })
   }
 
   function cooldownBlock(): Block | null {
@@ -733,7 +792,9 @@ export function createGate(harness: Harness, directory: string) {
   async function check(command: string): Promise<Block | null> {
     const block = await judgeCommand(command)
     if (!block || warnings.length === 0) return block
-    return { reason: [block.reason, ...warnings.map((w) => `  ${w}`)].join("\n") }
+    // Spread, not rebuild: the verdict metadata a harness acts on must survive
+    // the warnings suffix.
+    return { ...block, reason: [block.reason, ...warnings.map((w) => `  ${w}`)].join("\n") }
   }
 
   async function judgeCommand(command: string): Promise<Block | null> {
@@ -800,15 +861,22 @@ export function createGate(harness: Harness, directory: string) {
       cooldownMs: outcome.decision === "BLOCK" && COOLDOWN ? backoffMs(blockCount) : 0,
     })
     if (outcome.decision === "allow") return null
-    return { reason: blockMessage(outcome, hasGuardrails, harness.name) + `\n  ${command.slice(0, 200)}` }
+    return {
+      reason: blockMessage(outcome, hasGuardrails, harness.name) + `\n  ${command.slice(0, 200)}`,
+      kind: outcome.kind,
+      score: outcome.worst,
+      approvable: outcome.approvable,
+    }
   }
 
   // A rule, not a verdict: no endpoint call, no threshold, and the cooldown
   // counter is untouched — an agent that retries a refused edit pays nothing,
-  // it simply never gets to write the file. Honours SYSTEMONE_GATE=off, but
-  // not the runtime switch: that only pauses the model, not this rule.
+  // it simply never gets to write the file. Both off-switches skip it:
+  // SYSTEMONE_GATE=off, and the human's runtime switch, which is now a full
+  // disable of this plugin, not a model-only pause. The switch is the human's,
+  // so this stays out of the agent's reach (see touchesGateSwitch).
   function checkPath(path: string): Block | null {
-    if (process.env.SYSTEMONE_GATE === "off") return null
+    if (process.env.SYSTEMONE_GATE === "off" || !enabled) return null
     const hit = protectedPath(directory, path)
     if (!hit) return null
     const reason =
@@ -822,6 +890,7 @@ export function createGate(harness: Harness, directory: string) {
   return {
     check,
     checkPath,
+    noteHumanDecision,
     warnings,
     health,
     probe,

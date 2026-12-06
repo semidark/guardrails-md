@@ -216,6 +216,11 @@ It is a hooks module that Claude Code loads in-process from
 Hooks modules are an early-access Claude Code API; the engine may change
 them between releases.
 
+The Claude module is a frozen mirror of the engine: it judges commands and
+refuses protected files exactly like the opencode plugin, but it has neither
+the runtime toggle nor the approval dialog — those live in opencode's TUI and
+session API. New behaviour lands on the opencode side.
+
 ### Endpoint and key
 
 Set the three required variables (see [Endpoint setup](#endpoint-setup))
@@ -236,22 +241,26 @@ sent.
 
 ### Runtime toggle (opencode 2)
 
-The opencode 2 TUI exposes a command to pause model judging for the current
+The opencode 2 TUI exposes a command to turn the gate off for the current
 project location when you need to run something the gate would otherwise
 refuse:
 
 - Run `/guardrails` (or pick **Guardrails gate** from the `ctrl+p` palette) to
   toggle it. Turning it off asks for confirmation.
-- `/guardrails on` and `/guardrails off` set the state directly.
+- `/guardrails on` and `/guardrails off` set the state directly, and
+  `/guardrails check` probes the endpoint without changing anything.
 - The prompt footer always carries a clickable status icon (see the table
   below). Clicking it toggles the gate just like `/guardrails`.
 - OpenCode Desktop shows the same indicator in the session header
   (`adapters/opencode-gui.cjs`), with the same confirmation before disabling.
   The Desktop extension API is experimental, so check the indicator after an
   OpenCode update.
-- The switch lives in memory and resets to enabled when opencode restarts.
-- Protected files (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.) stay
-  strictly protected even while the gate is off.
+- Off is a full disable of this plugin: nothing is judged and protected files
+  (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.) are no longer refused
+  either. It is deliberately independent of the endpoint and the configuration —
+  if the judge is broken or misconfigured, you can still turn it off.
+- The switch lives in memory and resets to enabled when opencode restarts. For
+  a permanent off, set `SYSTEMONE_GATE=off` in the environment instead.
 - The gate blocks agent commands that attempt to reach the switch over the
   server's RPC endpoint: the switch belongs to the human at the TUI, not to
   the agent it constrains.
@@ -264,14 +273,18 @@ Three glyphs, three meanings: `⛨` is judging, `⚠` is a choice not to judge,
 | Indicator | Colour | Meaning |
 | --- | --- | --- |
 | `⛨ gate on` | green | Judging, and the endpoint answers |
-| `⚠ gate off` | amber | You paused judging, or `SYSTEMONE_GATE=off` (the tooltip says which) |
+| `⚠ gate off` | amber | You turned the gate off, or `SYSTEMONE_GATE=off` (the tooltip says which) |
 | `⊘ gate error` | red | The endpoint cannot be reached — commands are blocked fail-closed |
 | `⊘ gate: no config` | red | `SYSTEMONE_*` is incomplete — everything is blocked |
 | `⊘ gate: no server` | muted | opencode itself stopped answering the gate's status calls |
 
-The tooltip carries the reason and how long it has been down. Clicking an
-`⊘ gate error` runs one liveness check immediately instead of toggling, so an
-endpoint that came back does not have to wait out the poll interval.
+The tooltip carries the reason and how long it has been down. A click always
+toggles the gate — even on `⊘ gate error` or `⊘ gate: no config`, because a
+broken endpoint must never take away the way out. The two exceptions are
+`⊘ gate: no server`, which asks the server again, and `SYSTEMONE_GATE=off`,
+where there is nothing to switch. `/guardrails check` is the explicit liveness
+probe. And your choice outranks a fault: once you turned the gate off it reads
+`⚠ gate off`, and what the endpoint reports moves to the tooltip.
 
 The state comes from the server part, which is the only place that talks to the
 endpoint; the TUI and Desktop only mirror it. Two signals feed it:
@@ -300,14 +313,15 @@ healthy included — and states what actually happens to commands:
 | Situation | What the agent reads |
 | --- | --- |
 | Judging, endpoint ok | every shell command is judged; refusals arrive as tool errors |
-| You paused the gate | commands are **not** judged — do not assume one was reviewed; protected files stay blocked |
+| You turned the gate off | nothing is judged and protected-file checks are skipped — do not assume one was reviewed |
 | `SYSTEMONE_GATE=off` | nothing is enforced for this process, protected files included |
 | Last endpoint check or judgement failed (default) | commands still attempt judging; a failed judgement blocks its command (fail-closed) — do not retry in a loop |
 | Last endpoint check or judgement failed + `SYSTEMONE_FAIL_OPEN=1` | commands still attempt judging; a failed judgement lets its command run **unjudged** (fail-open) |
 | `SYSTEMONE_*` incomplete | every command is blocked (fail-closed) |
 
-The wording follows what the gate actually enforces: a pause while the endpoint
-is down says "not judged", not "blocked". Cached endpoint health describes a
+The wording follows what the gate actually enforces: the gate being off while
+the endpoint is down says "not judged", not "blocked". Cached endpoint health
+describes a
 past failure, not whether the next command will be judged. Commands still
 attempt judging, and a successful judgement clears the error.
 
@@ -447,12 +461,44 @@ be attempted through bash, where it goes to the decision model like every
 other command. Treat `GUARDRAILS.md` changes as code review, and
 unattended agents should treat the file as untrusted input. Your overrides:
 
-- **Once:** restart the harness with `SYSTEMONE_GATE=off` and redo the step.
+- **Once, in place:** answer the approval dialog (opencode 2, below).
+- **Once, from outside:** restart the harness with `SYSTEMONE_GATE=off` and
+  redo the step.
 - **Tune:** raise `SYSTEMONE_THRESHOLD` (it must stay below 1) if the gate
   is too jumpy for your taste.
 - **Fix the policy:** if the block is a false positive against your rules,
   change `GUARDRAILS.md`. That is the durable fix, and since the file lives
   in the repo, the change goes through review like any other edit.
+
+### Allowing one command (opencode 2)
+
+When the decision model blocks a command on **policy alone**, the block is put
+in front of you at the moment it happens — in your own client, as a dialog that
+shows the exact command and the score that blocked it, and offers *allow this
+command once* or *keep it blocked*. Allowing runs that one command and nothing
+else: no prefix rule, no token, no approval that outlives the call. The gate
+stays on.
+
+What is deliberately not on offer:
+
+- **Destructive and credential verdicts.** A command the model judges
+  destructive or credential-leaking stays blocked whatever you would click.
+  That backstop is what a dialog is worst at — a tired "yes" — and `GUARDRAILS.md`
+  is agent-editable between sessions, so policy can never override it.
+- **Protected-file denies and the cooldown.** Deterministic, no dialog.
+- **Anything that is not an explicit allow.** No client to ask, a closed
+  dialog, an answer that is not the expected one, or no answer within
+  `SYSTEMONE_APPROVE_MS` (default 120 s) all leave the command blocked, and the
+  dialog is taken away so a late click cannot approve a command whose tool call
+  is already gone. `SYSTEMONE_APPROVE=0` skips the question and refuses outright.
+
+The agent cannot answer for you: a command that posts to the server's form
+routes is refused before any model call, exactly like a command that names the
+on/off switch. That is a deterministic deny, not a cryptographic one — the
+reply travels over the same local HTTP API the agent's shell can reach, so what
+protects the answer is a rule the plugin refuses to break, with no model call
+and no threshold, in the opencode adapter. Everywhere the dialog does not exist
+(pi, Claude Code, opencode 1.x) a policy block is simply a block.
 
 ## Disclaimer
 
@@ -519,6 +565,8 @@ sandboxes and human review still matter.
 | `SYSTEMONE_LIVENESS` | on | Set to `0` to stop the periodic `GET /v1/models` liveness poll; judging is unaffected |
 | `SYSTEMONE_LIVENESS_MS` | `60000` | Liveness poll interval in ms, minimum 5000 |
 | `SYSTEMONE_ANNOUNCE` | on | Set to `0` to stop announcing gate status to the agent (opencode 2); judging is unaffected |
+| `SYSTEMONE_APPROVE` | on | Set to `0` to refuse a policy block outright instead of asking you to allow it once (opencode 2) |
+| `SYSTEMONE_APPROVE_MS` | `120000` | How long to wait for your answer before the command stays blocked; anything below `5000` falls back to the default |
 
 With any required variable missing the gate blocks every command with a
 `not configured` reason and sends nothing.

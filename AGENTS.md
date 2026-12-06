@@ -38,7 +38,10 @@ means editing the other to match:
 - `core.ts` (shared engine for opencode + pi) ↔ `hooks/register.ts` (Claude
   Code hooks module). It runs without Node and imports only plugin files, so it
   re-declares the questions, `decide()`, block wording, cooldown, and
-  `PROTECTED_PATHS`.
+  `PROTECTED_PATHS`. This mirror is **frozen**: the plugin is becoming
+  opencode-only, so the runtime switch and the human approval flow are not
+  mirrored there. Keep the verdict logic in step; do not port new opencode
+  behaviour into it.
 - `adapters/opencode-rpc.ts` (the `GateRpc` contract) ↔ `adapters/opencode-gui.cjs`
   (Desktop widget: plain CommonJS, no imports, mirrors the schema by hand).
 - `package.json` `version` ↔ `.claude-plugin/plugin.json` `version`.
@@ -60,7 +63,19 @@ dependencies", and fails if any production file references a vendor host/SDK
   `touchesGateSwitch()` in `adapters/opencode.ts` refuses agent shell commands
   that name the RPC id; keep the switch unreachable from a judged command.
 - Protected-file denies are deterministic (no model call, threshold, or
-  cooldown) and stay enforced even when the gate is paused.
+  cooldown). Only an off switch skips them — `SYSTEMONE_GATE=off` or the
+  human's runtime off, which is a full disable of the plugin. An endpoint
+  failure or missing config never disables them, and the human's off switch must
+  keep working in both cases.
+- **Human approval is policy-only and fails closed.** Only a block whose single
+  trigger is `guardrails_violation` is offered to the human (`Block.approvable`,
+  set by `decide()`); destructive, credential, cooldown and protected-path denies
+  never are. In `adapters/opencode.ts` every way of not answering — no form API,
+  no session id, a failed create, a cancel, a dead event stream, a timeout, an
+  answer that is not exactly `allow` — leaves the command blocked.
+  `touchesApproval()` keeps a judged command from settling a form itself, the way
+  `touchesGateSwitch()` does for the switch; both must be updated if the server's
+  form or RPC routes ever change.
 
 ## Layout
 

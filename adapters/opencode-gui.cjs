@@ -7,6 +7,10 @@
 // is duplicated here by hand because the host loads this file as plain CommonJS
 // with no bundler and no import of the package's own modules — change
 // adapters/opencode-rpc.ts and change this too.
+//
+// Off is a full disable of this plugin — no judging, no protected-file checks —
+// and a click always offers it, even when the endpoint is down or the
+// configuration is broken: the human must always have a way out.
 const { Plugin, Slot } = require("@opencode/plugin/gui")
 const { Rpc } = require("@opencode/plugin/rpc")
 const { createEffect, createSignal, onCleanup } = require("solid-js")
@@ -73,21 +77,8 @@ function indicatorFor(view) {
     }
   }
   const health = view.health
-  if (health && health.state === "unconfigured") {
-    return {
-      label: "⊘ gate: no config",
-      tone: "error",
-      hint: `${health.detail || "Endpoint not configured"}.\nEvery shell command is blocked until the operator sets them.`,
-    }
-  }
-  if (health && health.state === "error") {
-    const failures = health.failures > 1 ? ` (${health.failures} in a row)` : ""
-    return {
-      label: "⊘ gate error",
-      tone: "error",
-      hint: `${health.detail || "endpoint unreachable"}${failures}, ${formatAgo(health.at)}.\nShell commands are blocked (fail-closed). Click to check again.`,
-    }
-  }
+  // A human decision before any fault: the switch says what this plugin does,
+  // the endpoint only says what it would do if it were asked.
   if (health && health.state === "disabled") {
     return {
       label: "⚠ gate off",
@@ -96,16 +87,35 @@ function indicatorFor(view) {
     }
   }
   if (!view.enabled) {
+    const fault =
+      health && (health.state === "unconfigured" || health.state === "error")
+        ? `\nThe endpoint also reports: ${health.detail || health.state}.`
+        : ""
     return {
       label: "⚠ gate off",
       tone: "warn",
-      hint: "Shell commands in this project run unjudged.\nClick to turn judging back on.",
+      hint: `Nothing is judged and protected files are not checked in this project.\nClick to turn the gate back on.${fault}`,
+    }
+  }
+  if (health && health.state === "unconfigured") {
+    return {
+      label: "⊘ gate: no config",
+      tone: "error",
+      hint: `${health.detail || "Endpoint not configured"}.\nEvery shell command is blocked until the operator sets them.\nClick to turn the gate off instead.`,
+    }
+  }
+  if (health && health.state === "error") {
+    const failures = health.failures > 1 ? ` (${health.failures} in a row)` : ""
+    return {
+      label: "⊘ gate error",
+      tone: "error",
+      hint: `${health.detail || "endpoint unreachable"}${failures}, ${formatAgo(health.at)}.\nShell commands are blocked (fail-closed). Click to turn the gate off.`,
     }
   }
   return {
     label: "⛨ gate on",
     tone: "ok",
-    hint: "Shell commands are judged before they run.\nClick to pause judging for this project.",
+    hint: "Shell commands are judged before they run.\nClick to turn the gate off for this project.",
   }
 }
 
@@ -192,35 +202,15 @@ module.exports = {
               }
             }
 
-            async function check() {
-              if (!active || busy()) return
-              setBusy(true)
-              try {
-                const res = await rpc.check({}, { location, signal: AbortSignal.timeout(12000) })
-                if (!active) return
-                mirror(res)
-                const down = res.health && res.health.state === "error"
-                toast(
-                  ctx,
-                  "Guardrails gate",
-                  down ? `Still down: ${(res.health && res.health.detail) || "endpoint unreachable"}` : "The endpoint answers.",
-                  down ? "default" : "success",
-                )
-              } catch (err) {
-                if (active) {
-                  toast(ctx, "Guardrails gate", `Could not reach the gate: ${String(err && err.message ? err.message : err)}`, "error")
-                }
-              } finally {
-                if (active) setBusy(false)
-              }
-            }
-
+            // A click always means the same thing in every state the human can
+            // reach: toggle the gate. Even a broken endpoint or a missing
+            // configuration must leave a way out, so no state swallows the
+            // click into a health probe.
             toggle = async () => {
               if (!active || busy()) return
               const current = view()
               const indicator = indicatorFor(current)
               if (indicator.tone === "muted") return refresh()
-              if (indicator.tone === "error") return check()
               if (current.health && current.health.state === "disabled") {
                 toast(ctx, "Guardrails gate", "SYSTEMONE_GATE=off — the gate is inactive for this process, so there is nothing to switch.")
                 return
@@ -235,8 +225,9 @@ module.exports = {
                   ? await ctx.dialogs.confirm({
                       title: "Disable the guardrails gate?",
                       description:
-                        "Shell commands in this project will run without the decision model until you " +
-                        "turn it back on or opencode restarts. Protected files stay protected.",
+                        "Shell commands in this project will run without the decision model, and " +
+                        "protected files will no longer be refused, until you turn it back on or " +
+                        "opencode restarts.",
                       confirm: "Disable",
                       cancel: "Keep on",
                       danger: true,
@@ -255,7 +246,9 @@ module.exports = {
                   toast(
                     ctx,
                     "Guardrails gate",
-                    res.enabled ? "On — shell commands are judged again." : "Off — shell commands run unjudged.",
+                    res.enabled
+                      ? "On — shell commands are judged again."
+                      : "Off — nothing is judged and protected files are not checked.",
                     res.enabled ? "success" : "default",
                   )
                 }

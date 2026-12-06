@@ -218,8 +218,8 @@ describe("indicatorFor", () => {
     expect(indicator.tone).toBe(tone)
   })
 
-  it("Given the endpoint is down while the switch is off, When the indicator is computed, Then the fault outranks the choice", () => {
-    expect(indicatorFor(view({ enabled: false, health: { state: "error", at: 0 } })).label).toBe("⊘ gate error")
+  it("Given the endpoint is down while the switch is off, When the indicator is computed, Then the human's choice outranks the fault", () => {
+    expect(indicatorFor(view({ enabled: false, health: { state: "error", at: 0 } })).label).toBe("⚠ gate off")
   })
 
   it("Given two lost polls, When the indicator is computed, Then the last known state is still shown", () => {
@@ -257,11 +257,19 @@ describe("opencode TUI endpoint health", () => {
     expect(fake.footerIcon()).toMatchObject({ props: { children: "⊘ gate: no server", fg: "gray" } })
   })
 
-  it("Given the endpoint is down, When the footer is clicked, Then it re-checks instead of toggling", async () => {
+  it("Given the endpoint is down, When the footer is clicked, Then the human can still turn the gate off", async () => {
     const fake = fakeContext(true, down)
     await load(fake)
     fake.footerIcon().props.onMouseUp()
     await vi.runOnlyPendingTimersAsync()
+    expect(fake.setEnabled).toHaveBeenCalledWith({ enabled: false }, { location: LOCATION })
+    expect(fake.check).not.toHaveBeenCalled()
+  })
+
+  it("Given the endpoint is down, When the user runs /guardrails check, Then the health is probed without toggling", async () => {
+    const fake = fakeContext(true, down)
+    await load(fake)
+    await fake.command().run("check")
     expect(fake.check).toHaveBeenCalledWith({}, { location: LOCATION })
     expect(fake.setEnabled).not.toHaveBeenCalled()
     expect(fake.context.ui.dialog.confirm).not.toHaveBeenCalled()

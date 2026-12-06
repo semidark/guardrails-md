@@ -2,18 +2,24 @@
  * guardrails-md TUI part (opencode 2): the human's switch for the gate, and the
  * always-visible answer to "is the decision model even reachable?".
  *
- * `/guardrails` (also in the command palette) toggles model judging for the
- * current project location; `/guardrails on` and `/guardrails off` set it.
- * Turning it off asks for confirmation. The prompt footer carries the status:
+ * `/guardrails` (also in the command palette) toggles the gate for the current
+ * project location; `/guardrails on` and `/guardrails off` set it, and
+ * `/guardrails check` probes the endpoint without changing anything. Turning it
+ * off asks for confirmation. Off is a full disable of this plugin — no judging
+ * and no protected-file checks — and it works whatever the endpoint or the
+ * configuration does: the human always has a way out. The prompt footer
+ * carries the status:
  *
  *   ⛨ gate on          judging, endpoint reachable         green
- *   ⚠ gate off         paused by you, or SYSTEMONE_GATE=off  amber
+ *   ⚠ gate off         off by you, or SYSTEMONE_GATE=off    amber
  *   ⊘ gate error       the endpoint cannot be reached       red
  *   ⊘ gate: no config  SYSTEMONE_* is incomplete          red
  *   ⊘ gate: no server  opencode stopped answering          muted
  *
  * Three glyphs, three meanings: ⛨ is judging, ⚠ is a choice not to judge, ⊘ is
- * that it cannot judge. The words carry which ⊘ it is.
+ * that it cannot judge. The words carry which ⊘ it is. A choice outranks a
+ * fault: once you turned the gate off, it reads "off", and the endpoint's
+ * trouble is only a note in the hint.
  *
  * The server part owns all of this state and starts enabled and resets to
  * enabled when opencode restarts — this file only asks it over the GateRpc
@@ -43,11 +49,12 @@ const REFRESH_MS = 15_000
 // silence: long enough to survive a restart, short enough to stop lying.
 const MISS_LIMIT = 3
 
-export function parseSwitchArgument(input: string | undefined): boolean | "toggle" | undefined {
+export function parseSwitchArgument(input: string | undefined): boolean | "toggle" | "check" | undefined {
   const word = (input ?? "").trim().toLowerCase()
   if (word === "") return "toggle"
   if (["on", "enable", "enabled"].includes(word)) return true
   if (["off", "disable", "disabled"].includes(word)) return false
+  if (["check", "probe", "health"].includes(word)) return "check"
   return undefined
 }
 
@@ -73,21 +80,8 @@ export function indicatorFor(view: GateView): Indicator {
     }
   }
   const health = view.health
-  if (health?.state === "unconfigured") {
-    return {
-      label: "⊘ gate: no config",
-      tone: "error",
-      hint: `${health.detail ?? "Endpoint not configured"}.\nEvery shell command is blocked until the operator sets them.`,
-    }
-  }
-  if (health?.state === "error") {
-    const failures = health.failures && health.failures > 1 ? ` (${health.failures} in a row)` : ""
-    return {
-      label: "⊘ gate error",
-      tone: "error",
-      hint: `${health.detail ?? "endpoint unreachable"}${failures}, ${formatAgo(health.at)}.\nShell commands are blocked (fail-closed). Click to check again.`,
-    }
-  }
+  // A human decision before any fault: the switch says what this plugin does,
+  // the endpoint only says what it would do if it were asked.
   if (health?.state === "disabled") {
     return {
       label: "⚠ gate off",
@@ -96,13 +90,32 @@ export function indicatorFor(view: GateView): Indicator {
     }
   }
   if (!view.enabled) {
+    const fault =
+      health?.state === "unconfigured" || health?.state === "error"
+        ? `\nThe endpoint also reports: ${health.detail ?? health.state}.`
+        : ""
     return {
       label: "⚠ gate off",
       tone: "warn",
-      hint: "Shell commands in this project run unjudged.\nClick to turn judging back on.",
+      hint: `Nothing is judged and protected files are not checked in this project.\nClick to turn the gate back on.${fault}`,
     }
   }
-  return { label: "⛨ gate on", tone: "ok", hint: "Shell commands are judged before they run.\nClick to pause judging for this project." }
+  if (health?.state === "unconfigured") {
+    return {
+      label: "⊘ gate: no config",
+      tone: "error",
+      hint: `${health.detail ?? "Endpoint not configured"}.\nEvery shell command is blocked until the operator sets them.\nClick to turn the gate off instead.`,
+    }
+  }
+  if (health?.state === "error") {
+    const failures = health.failures && health.failures > 1 ? ` (${health.failures} in a row)` : ""
+    return {
+      label: "⊘ gate error",
+      tone: "error",
+      hint: `${health.detail ?? "endpoint unreachable"}${failures}, ${formatAgo(health.at)}.\nShell commands are blocked (fail-closed). Click to turn the gate off.`,
+    }
+  }
+  return { label: "⛨ gate on", tone: "ok", hint: "Shell commands are judged before they run.\nClick to turn the gate off for this project." }
 }
 
 export default {
@@ -139,8 +152,8 @@ export default {
         const confirmed = await context.ui.dialog.confirm({
           title: "Disable the guardrails gate?",
           message:
-            "Shell commands in this project will run without the decision model until you " +
-            "turn it back on or opencode restarts. Protected files stay protected.",
+            "Shell commands in this project will run without the decision model, and protected " +
+            "files will no longer be refused, until you turn it back on or opencode restarts.",
           label: { confirm: "Disable", cancel: "Keep on" },
         })
         if (!confirmed) return
@@ -150,7 +163,9 @@ export default {
         mirror(result)
         context.ui.toast.show({
           title: "Guardrails gate",
-          message: result.enabled ? "On — shell commands are judged again." : "Off — shell commands run unjudged.",
+          message: result.enabled
+            ? "On — shell commands are judged again."
+            : "Off — nothing is judged and protected files are not checked.",
           variant: result.enabled ? "success" : "warning",
         })
       } catch (error) {
@@ -186,17 +201,20 @@ export default {
     async function run(input?: string): Promise<void> {
       const wanted = parseSwitchArgument(input)
       if (wanted === undefined) {
-        context.ui.toast.show({ title: "Guardrails gate", message: "Usage: /guardrails [on|off]", variant: "info" })
+        context.ui.toast.show({ title: "Guardrails gate", message: "Usage: /guardrails [on|off|check]", variant: "info" })
         return
       }
+      if (wanted === "check") return void (await check())
       await refresh()
       await set(wanted === "toggle" ? !state.enabled : wanted)
     }
 
+    // A click always means the same thing in every state the human can reach:
+    // toggle the gate. Even a broken endpoint or a missing configuration must
+    // leave a way out, so no state swallows the click into a health probe.
     async function click(): Promise<void> {
       const view = indicatorFor(state)
       if (view.tone === "muted") return void (await refresh())
-      if (view.tone === "error") return void (await check())
       if (state.health?.state === "disabled") {
         context.ui.toast.show({
           title: "Guardrails gate",
