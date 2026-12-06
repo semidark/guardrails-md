@@ -315,13 +315,16 @@ export function failOpenEnabled(): boolean {
 
 // --- human approval ----------------------------------------------------------
 // A policy-only block is the human's to wave through: once, for the exact
-// command that was judged, asked at the moment of the block. On by default;
-// SYSTEMONE_APPROVE=0 keeps the old behaviour of refusing outright. The wait is
-// bounded — an agent must never park a tool call in front of a dialog nobody is
-// going to answer — and every non-answer (timeout, cancel, error, unknown
-// answer) leaves the command blocked.
+// command that was judged, asked at the moment of the block. Off by default:
+// SYSTEMONE_APPROVE=1 turns the question on. The dialog is currently invisible
+// in the TUI because of an upstream bug (anomalyco/opencode#68534 — plugin-
+// created forms are published without a location), so asking by default would
+// only make every policy block wait out the timeout. The wait is bounded — an
+// agent must never park a tool call in front of a dialog nobody is going to
+// answer — and every non-answer (timeout, cancel, error, unknown answer)
+// leaves the command blocked.
 export function approvalEnabled(): boolean {
-  return !/^(0|false|no)$/i.test(process.env.SYSTEMONE_APPROVE ?? "")
+  return /^(1|true|yes)$/i.test(process.env.SYSTEMONE_APPROVE ?? "")
 }
 
 const APPROVAL_DEFAULT_MS = 120_000

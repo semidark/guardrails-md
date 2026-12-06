@@ -66,6 +66,8 @@ beforeEach(() => {
   delete process.env.SYSTEMONE_LOG
   delete process.env.SYSTEMONE_THRESHOLD
   delete process.env.SYSTEMONE_COOLDOWN
+  delete process.env.SYSTEMONE_APPROVE
+  delete process.env.SYSTEMONE_APPROVE_MS
   vi.stubGlobal("fetch", fetchMock)
   mockAnswers(allow)
 })
@@ -865,10 +867,18 @@ describe("noteHumanDecision", () => {
 })
 
 describe("approval config", () => {
-  it("Given no approval env, When asked, Then approval is on with a bounded wait", async () => {
+  it("Given no approval env, When asked, Then approval is off with a bounded wait", async () => {
+    // Opt-in until the upstream form-location bug ships a fix
+    // (anomalyco/opencode#68534): an invisible dialog would only stall blocks.
     const { approvalEnabled, approvalTimeoutMs } = await loadCore()
-    expect(approvalEnabled()).toBe(true)
+    expect(approvalEnabled()).toBe(false)
     expect(approvalTimeoutMs()).toBe(120_000)
+  })
+
+  it("Given SYSTEMONE_APPROVE=1, When asked, Then approval is on", async () => {
+    process.env.SYSTEMONE_APPROVE = "1"
+    const { approvalEnabled } = await loadCore()
+    expect(approvalEnabled()).toBe(true)
   })
 
   it("Given SYSTEMONE_APPROVE=0, When asked, Then approval is off", async () => {

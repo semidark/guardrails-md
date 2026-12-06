@@ -472,6 +472,12 @@ unattended agents should treat the file as untrusted input. Your overrides:
 
 ### Allowing one command (opencode 2)
 
+Approval is **off by default** (`SYSTEMONE_APPROVE=1` to turn it on): the dialog
+is invisible in the TUI until the upstream fix for
+[anomalyco/opencode#68534](https://github.com/anomalyco/opencode/issues/68534)
+ships, and an invisible dialog would only delay every policy block by the
+answer timeout. With it on:
+
 When the decision model blocks a command on **policy alone**, the block is put
 in front of you at the moment it happens — in your own client, as a dialog that
 shows the exact command and the score that blocked it, and offers *allow this
@@ -490,7 +496,12 @@ What is deliberately not on offer:
   dialog, an answer that is not the expected one, or no answer within
   `SYSTEMONE_APPROVE_MS` (default 120 s) all leave the command blocked, and the
   dialog is taken away so a late click cannot approve a command whose tool call
-  is already gone. `SYSTEMONE_APPROVE=0` skips the question and refuses outright.
+  is already gone. Approval is **off by default** — `SYSTEMONE_APPROVE=1` turns
+  the question on, `SYSTEMONE_APPROVE=0` refuses outright like before. The
+  dialog is currently invisible in the TUI because of an upstream bug
+  ([anomalyco/opencode#68534](https://github.com/anomalyco/opencode/issues/68534):
+  plugin-created forms are published without a location), so the default stays
+  off until that fix ships.
 
 The agent cannot answer for you: a command that posts to the server's form
 routes is refused before any model call, exactly like a command that names the
@@ -565,7 +576,7 @@ sandboxes and human review still matter.
 | `SYSTEMONE_LIVENESS` | on | Set to `0` to stop the periodic `GET /v1/models` liveness poll; judging is unaffected |
 | `SYSTEMONE_LIVENESS_MS` | `60000` | Liveness poll interval in ms, minimum 5000 |
 | `SYSTEMONE_ANNOUNCE` | on | Set to `0` to stop announcing gate status to the agent (opencode 2); judging is unaffected |
-| `SYSTEMONE_APPROVE` | on | Set to `0` to refuse a policy block outright instead of asking you to allow it once (opencode 2) |
+| `SYSTEMONE_APPROVE` | – | Set to `1` to let a policy-only block be put to you for a one-time allow (opencode 2). Off by default until the upstream dialog fix ([#68534](https://github.com/anomalyco/opencode/issues/68534)) ships; off means a policy block is refused outright |
 | `SYSTEMONE_APPROVE_MS` | `120000` | How long to wait for your answer before the command stays blocked; anything below `5000` falls back to the default |
 
 With any required variable missing the gate blocks every command with a

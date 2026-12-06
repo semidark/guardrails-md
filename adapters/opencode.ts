@@ -35,8 +35,9 @@
  * command — allow once or keep it blocked. Anything that is not an explicit
  * allow (no client, cancel, timeout, an answer we did not ask for) keeps the
  * command blocked, and destructive or credential verdicts are never offered for
- * approval at all. SYSTEMONE_APPROVE=0 skips the question; SYSTEMONE_APPROVE_MS
- * bounds the wait (default 120 s).
+ * approval at all. Off by default — SYSTEMONE_APPROVE=1 turns the question on
+ * (the dialog is invisible in the TUI until anomalyco/opencode#68534 is fixed);
+ * SYSTEMONE_APPROVE_MS bounds the wait (default 120 s).
  *
  * Announcement (2.x only): the same state reaches the agent as a durable
  * per-session instruction entry (key "guardrails-gate"), which opencode

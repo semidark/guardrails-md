@@ -887,6 +887,19 @@ describe("opencode 2 adapter: human approval", () => {
   beforeEach(() => {
     writeFileSync(join(dir, "GUARDRAILS.md"), "# rules\n## The agent MUST NOT\n- install packages globally")
     policyAnswers()
+    // Approval is opt-in (see core.ts); this suite exercises the opt-in path.
+    vi.stubEnv("SYSTEMONE_APPROVE", "1")
+  })
+
+  it("Given no SYSTEMONE_APPROVE, When a policy block happens, Then the human is not asked", async () => {
+    // The opt-in default: until anomalyco/opencode#68534 is fixed the dialog
+    // would be invisible, so a policy block must refuse outright.
+    vi.stubEnv("SYSTEMONE_APPROVE", undefined)
+    const { tool, create } = await setupV2WithApproval()
+    await expect(tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })).rejects.toThrow(
+      /guardrails_violation=0\.90/,
+    )
+    expect(create).not.toHaveBeenCalled()
   })
 
   it("Given a policy block, When the human allows it, Then the command runs", async () => {

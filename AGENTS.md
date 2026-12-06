@@ -67,7 +67,10 @@ dependencies", and fails if any production file references a vendor host/SDK
   human's runtime off, which is a full disable of the plugin. An endpoint
   failure or missing config never disables them, and the human's off switch must
   keep working in both cases.
-- **Human approval is policy-only and fails closed.** Only a block whose single
+- **Human approval is policy-only and fails closed, and it is opt-in.**
+  `SYSTEMONE_APPROVE=1` turns it on; the default refuses policy blocks outright
+  because the TUI dialog is invisible until anomalyco/opencode#68534 ships.
+  Only a block whose single
   trigger is `guardrails_violation` is offered to the human (`Block.approvable`,
   set by `decide()`); destructive, credential, cooldown and protected-path denies
   never are. In `adapters/opencode.ts` every way of not answering — no form API,
