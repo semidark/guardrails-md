@@ -44,6 +44,8 @@
  * line, always present, deduplicated per session; SYSTEMONE_ANNOUNCE=0 stops
  * it. A failed announcement never changes what the gate does to a command.
  */
+import { appendFileSync, mkdirSync } from "node:fs"
+import { randomUUID } from "node:crypto"
 import type { Plugin as V1Plugin } from "@opencode-ai/plugin"
 import type { Plugin as V2 } from "@opencode/plugin"
 import {
@@ -72,6 +74,19 @@ function opencode(): Harness {
     guardrailPaths: ["GUARDRAILS.md", ".opencode/GUARDRAILS.md", "guardrails.md", ".opencode/guardrails.md"],
     logPath: `${home}/.cache/opencode/systemone-gate.log`,
   }
+}
+
+// Approval diagnostics share the opt-in audit log (SYSTEMONE_LOG=1): stage
+// names, form ids and durations only — never command text, which can carry
+// secrets. When a dialog never appears, this is what tells the human whether
+// the plugin context even has the form API, instead of leaving them to guess.
+function approvalLog(entry: Record<string, unknown>) {
+  if (!/^(1|true|yes)$/i.test(process.env.SYSTEMONE_LOG ?? "")) return
+  const path = `${process.env.HOME}/.cache/opencode/systemone-gate.log`
+  try {
+    mkdirSync(path.replace(/\/[^/]+$/, ""), { recursive: true })
+    appendFileSync(path, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + "\n")
+  } catch {}
 }
 
 // *** Begin Patch / @@ patch text: every marker line names a file.
@@ -328,11 +343,53 @@ export default {
     const eventStream = (ctx as { event?: { subscribe?: (input: unknown) => AsyncIterable<never> } }).event
     const canApprove = approvalEnabled() && typeof sessionForm?.create === "function" && typeof eventStream?.subscribe === "function"
     const APPROVAL_COMMAND_MAX = 600
+    // One line per project at load: when no dialog ever appears, the audit log
+    // has to say whether this plugin context even has the form API.
+    approvalLog({
+      evt: "approval-capabilities",
+      approve: approvalEnabled(),
+      create: typeof sessionForm?.create === "function",
+      cancel: typeof sessionForm?.cancel === "function",
+      events: typeof eventStream?.subscribe === "function",
+    })
+
+    /** Never let one step park the tool call: resolve undefined once ms pass,
+     * whatever the promise is still doing. */
+    function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(undefined), ms)
+        p.then(
+          (value) => (clearTimeout(timer), resolve(value)),
+          () => (clearTimeout(timer), resolve(undefined)),
+        )
+      })
+    }
 
     /** Null when the human allowed it; otherwise the line the agent is told. */
     async function askHuman(sessionID: string, block: Block, command: string): Promise<string | null> {
-      const created = (await sessionForm!
-        .create!({
+      const started = Date.now()
+      const budget = approvalTimeoutMs()
+      // The form id is ours, not the server's: the reply listener below filters
+      // on it from the first event, before create() has even returned.
+      const formID = randomUUID()
+      const controller = new AbortController()
+      let answered = false
+      let allowed = false
+      // Listener first, form second: a human who answers instantly must not be
+      // able to settle the form before the gate is listening for the reply.
+      const wait = (async () => {
+        for await (const event of eventStream!.subscribe!({ types: ["form.replied", "form.cancelled"], signal: controller.signal })) {
+          const data = (event as { data?: { id?: string; answer?: Record<string, unknown> } }).data
+          if (data?.id !== formID) continue
+          answered = true
+          allowed = (event as { type?: string }).type === "form.replied" && data.answer?.decision === "allow"
+          return
+        }
+      })().catch(() => {})
+      approvalLog({ evt: "approval-open", sessionID, formID, kind: block.kind })
+      const opened = await Promise.race([
+        sessionForm!.create!({
+          id: formID,
           sessionID,
           title: "Guardrails gate: allow this command once?",
           fields: [
@@ -352,50 +409,59 @@ export default {
               ],
             },
           ],
-        })
-        .catch(() => null)) as { id?: unknown } | null
-      const formID = typeof created?.id === "string" ? created.id : undefined
-      if (!formID) return `  Your human could not be asked — no dialog could be opened. Ask them directly.`
+        }).then(
+          () => {
+            approvalLog({ evt: "approval-created", formID, ms: Date.now() - started })
+            return true
+          },
+          (err: unknown) => {
+            approvalLog({ evt: "approval-create-failed", formID, error: err instanceof Error ? err.message : String(err) })
+            return false
+          },
+        ),
+        // A create that never returns is a failed create: without this the wait
+        // below could park the tool call for the whole approval budget before
+        // anyone even saw a dialog.
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), Math.min(10_000, budget))),
+      ])
+      if (opened === false) {
+        controller.abort()
+        return `  Your human could not be asked — no dialog could be opened. Ask them directly.`
+      }
+      // opened === undefined: create is still in flight. Keep waiting anyway —
+      // if it lands the dialog is real and answerable; if it never does, the
+      // overall timeout below takes the command back.
 
-      // The reply is an event, not a return value: a form is settled once, by
-      // reply or cancel, and only the stream carries the answer itself.
-      const controller = new AbortController()
+      const remaining = Math.max(1_000, budget - (Date.now() - started))
       let timedOut = false
       let timer: ReturnType<typeof setTimeout> | undefined
-      let answered = false
-      let allowed = false
-      const wait = (async () => {
-        for await (const event of eventStream!.subscribe!({ types: ["form.replied", "form.cancelled"], signal: controller.signal })) {
-          const data = (event as { data?: { id?: string; answer?: Record<string, unknown> } }).data
-          if (data?.id !== formID) continue
-          answered = true
-          allowed = (event as { type?: string }).type === "form.replied" && data.answer?.decision === "allow"
-          return
-        }
-      })().catch(() => {
-        answered = false
-      })
-      const timeout = new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true
-          resolve()
-        }, approvalTimeoutMs())
-      })
-      try {
-        await Promise.race([wait, timeout])
-      } finally {
-        clearTimeout(timer)
-        controller.abort()
-      }
+      await Promise.race([
+        wait,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true
+            resolve()
+          }, remaining)
+        }),
+      ])
+      clearTimeout(timer)
+      controller.abort()
       if (timedOut) {
         // Nobody answered: take the dialog away, so a late click cannot approve a
-        // command whose tool call is already gone.
-        await sessionForm!.cancel!({ sessionID, formID, message: "No answer — the command stayed blocked." }).catch(() => {})
-        return `  Nobody answered within ${Math.round(approvalTimeoutMs() / 1000)}s, so it stayed blocked. Do not retry it.`
+        // command whose tool call is already gone. The cancel is bounded too —
+        // nothing in here may hang the tool call.
+        approvalLog({ evt: "approval-timeout", formID, ms: Date.now() - started })
+        if (sessionForm!.cancel)
+          await within(sessionForm!.cancel({ sessionID, formID, message: "No answer — the command stayed blocked." }).catch(() => {}), 5_000)
+        return `  Nobody answered within ${Math.round(budget / 1000)}s, so it stayed blocked. Do not retry it.`
       }
       // The stream ended before the form was settled: still nobody answered, and
       // the gate does not guess what an absent answer meant.
-      if (!answered) return `  No answer reached the gate — the dialog went away. It stayed blocked.`
+      if (!answered) {
+        approvalLog({ evt: "approval-lost", formID, ms: Date.now() - started })
+        return `  No answer reached the gate — the dialog went away. It stayed blocked.`
+      }
+      approvalLog({ evt: allowed ? "approval-allowed" : "approval-denied", formID, ms: Date.now() - started })
       if (allowed) return null
       return `  Your human saw it and kept it blocked. Do not retry it or rephrase it — ask them what to do instead.`
     }
@@ -406,12 +472,20 @@ export default {
     await ctx.tool.hook("execute.before", async (event) => {
       const sessionID = (event as { sessionID?: string }).sessionID
       try {
-        await guard(
-          gate,
-          event.tool,
-          event.input as Args,
-          canApprove && sessionID ? (block, command) => askHuman(sessionID, block, command) : undefined,
-        )
+        // When approval is on but this plugin context cannot open a dialog, say
+        // so in the refusal: a silent fallback to the old behaviour is what made
+        // the missing dialog impossible to diagnose.
+        const ask = !sessionID || !approvalEnabled()
+          ? undefined
+          : canApprove
+            ? (block: Block, command: string) => askHuman(sessionID, block, command)
+            : () =>
+                Promise.resolve(
+                  `  No approval dialog is available in this plugin context (form API ${
+                    typeof sessionForm?.create === "function" ? "present" : "missing"
+                  }, event stream ${typeof eventStream?.subscribe === "function" ? "present" : "missing"}), so it stays blocked.`,
+                )
+        await guard(gate, event.tool, event.input as Args, ask)
       } finally {
         // This session first, with a bounded wait: it just learned news. It
         // also records the sessionID for the fan-out above.

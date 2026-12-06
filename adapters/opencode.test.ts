@@ -794,13 +794,16 @@ type ApprovalHook = (event: { tool: string; input: Record<string, unknown>; sess
 /**
  * The event stream the adapter waits on, driven by the test: a form is settled
  * by a reply or a cancel event, and a stream that ends or breaks without either
- * is the "nobody answered" case.
+ * is the "nobody answered" case. Live-only like the server's fan-out: an event
+ * pushed before anyone subscribed is gone, which is what makes the
+ * listener-before-form order observable in these tests.
  */
 function makeFormStream() {
   const queued: unknown[] = []
   let wake: () => void = () => {}
   let ended = false
   let broken = false
+  let subscribed = false
   const notify = () => {
     const fn = wake
     wake = () => {}
@@ -809,7 +812,8 @@ function makeFormStream() {
   async function* iterate(signal?: AbortSignal) {
     for (;;) {
       while (queued.length) yield queued.shift()
-      if (ended || broken) return
+      if (broken) throw new Error("the event stream broke")
+      if (ended) return
       if (signal?.aborted) return
       await new Promise<void>((resolve) => {
         wake = resolve
@@ -817,15 +821,15 @@ function makeFormStream() {
       })
     }
   }
+  const push = (event: unknown) => {
+    if (!subscribed) return
+    queued.push(event)
+    notify()
+  }
   return {
-    reply: (id: string, decision: unknown) => {
-      queued.push({ type: "form.replied", data: { id, sessionID: "s1", answer: { decision } } })
-      notify()
-    },
-    cancelEvent: (id: string) => {
-      queued.push({ type: "form.cancelled", data: { id, sessionID: "s1" } })
-      notify()
-    },
+    reply: (id: string, decision: unknown) =>
+      push({ type: "form.replied", data: { id, sessionID: "s1", answer: { decision } } }),
+    cancelEvent: (id: string) => push({ type: "form.cancelled", data: { id, sessionID: "s1" } }),
     end: () => {
       ended = true
       notify()
@@ -834,15 +838,24 @@ function makeFormStream() {
       broken = true
       notify()
     },
-    subscribe: (input?: { signal?: AbortSignal }) => iterate(input?.signal),
+    subscribe: (input?: { signal?: AbortSignal }) => {
+      subscribed = true
+      return iterate(input?.signal)
+    },
   }
+}
+
+/** The form id the adapter generated and passed to create — the tests answer
+ * that one, exactly like the client would. */
+function formId(create: { mock: { calls: unknown[][] } }): string {
+  return (create.mock.calls[0][0] as { id: string }).id
 }
 
 async function setupV2WithApproval() {
   const mod = await import("./opencode.ts")
   const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
   const stream = makeFormStream()
-  const create = vi.fn(async () => ({ id: "form_1" }))
+  const create = vi.fn(async (input?: { id?: string }) => ({ id: input?.id ?? "form_1" }))
   const cancel = vi.fn(async () => ({}))
   await mod.default.setup({
     location: { directory: dir },
@@ -880,7 +893,7 @@ describe("opencode 2 adapter: human approval", () => {
     const { tool, create, stream } = await setupV2WithApproval()
     const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-    stream.reply("form_1", "allow")
+    stream.reply(formId(create), "allow")
     await expect(call).resolves.toBeUndefined()
   })
 
@@ -895,7 +908,61 @@ describe("opencode 2 adapter: human approval", () => {
     expect(input.fields[0].description).toContain(POLICY_COMMAND)
     expect(input.fields[0].description).toMatch(/guardrails_violation=0\.90/)
     expect(input.fields[0].options.map((o: { value: string }) => o.value)).toEqual(["allow", "reject"])
-    stream.reply("form_1", "allow")
+    expect(input.id).toBeTruthy()
+    stream.reply(formId(create), "allow")
+    await expect(call).resolves.toBeUndefined()
+  })
+
+  it("Given a policy block, When the dialog opens, Then the reply listener is up before the form exists", async () => {
+    const mod = await import("./opencode.ts")
+    const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
+    const order: string[] = []
+    const stream = makeFormStream()
+    const create = vi.fn(async () => {
+      order.push("create")
+      return { id: "f" }
+    })
+    await mod.default.setup({
+      location: { directory: dir },
+      tool: { hook: toolHook },
+      session: { form: { create, cancel: vi.fn() } },
+      event: {
+        subscribe: (input?: { signal?: AbortSignal }) => {
+          order.push("subscribe")
+          return stream.subscribe(input)
+        },
+      },
+    } as never)
+    const tool = toolHook.mock.calls[0][1] as ApprovalHook
+    const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+    expect(order.indexOf("subscribe")).toBeLessThan(order.indexOf("create"))
+    stream.reply(formId(create), "reject")
+    await expect(call).rejects.toThrow(/kept it blocked/)
+  })
+
+  it("Given the human answers while create is still in flight, Then the reply still settles the command", async () => {
+    const mod = await import("./opencode.ts")
+    const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
+    const stream = makeFormStream()
+    let finishCreate!: () => void
+    const create = vi.fn(
+      (input: { id: string }) =>
+        new Promise((resolve) => {
+          finishCreate = () => resolve({ id: input.id })
+        }),
+    )
+    await mod.default.setup({
+      location: { directory: dir },
+      tool: { hook: toolHook },
+      session: { form: { create, cancel: vi.fn() } },
+      event: { subscribe: stream.subscribe },
+    } as never)
+    const tool = toolHook.mock.calls[0][1] as ApprovalHook
+    const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
+    await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+    stream.reply(formId(create), "allow")
+    finishCreate()
     await expect(call).resolves.toBeUndefined()
   })
 
@@ -903,7 +970,7 @@ describe("opencode 2 adapter: human approval", () => {
     const { tool, create, stream } = await setupV2WithApproval()
     const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-    stream.reply("form_1", "reject")
+    stream.reply(formId(create), "reject")
     await expect(call).rejects.toThrow(/guardrails_violation=0\.90[\s\S]*Your human saw it and kept it blocked/)
   })
 
@@ -911,7 +978,7 @@ describe("opencode 2 adapter: human approval", () => {
     const { tool, create, stream } = await setupV2WithApproval()
     const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-    stream.cancelEvent("form_1")
+    stream.cancelEvent(formId(create))
     await expect(call).rejects.toThrow(/kept it blocked/)
   })
 
@@ -919,7 +986,7 @@ describe("opencode 2 adapter: human approval", () => {
     const { tool, create, stream } = await setupV2WithApproval()
     const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
-    stream.reply("form_1", "allow always")
+    stream.reply(formId(create), "allow always")
     await expect(call).rejects.toThrow(/kept it blocked/)
   })
 
@@ -928,7 +995,7 @@ describe("opencode 2 adapter: human approval", () => {
     const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
     await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1))
     stream.reply("form_other", "allow")
-    stream.reply("form_1", "reject")
+    stream.reply(formId(create), "reject")
     await expect(call).rejects.toThrow(/kept it blocked/)
   })
 
@@ -951,13 +1018,13 @@ describe("opencode 2 adapter: human approval", () => {
   it("Given nobody answers, When the wait expires, Then the dialog is taken away and the command stays blocked", async () => {
     vi.useFakeTimers()
     try {
-      const { tool, cancel } = await setupV2WithApproval()
+      const { tool, create, cancel } = await setupV2WithApproval()
       const call = tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })
       await vi.advanceTimersByTimeAsync(0)
       const result = expect(call).rejects.toThrow(/Nobody answered within 120s/)
       await vi.advanceTimersByTimeAsync(120_000)
       await result
-      expect(cancel).toHaveBeenCalledWith({ sessionID: "s1", formID: "form_1", message: expect.any(String) })
+      expect(cancel).toHaveBeenCalledWith({ sessionID: "s1", formID: formId(create), message: expect.any(String) })
     } finally {
       vi.useRealTimers()
     }
@@ -978,7 +1045,7 @@ describe("opencode 2 adapter: human approval", () => {
     )
   })
 
-  it("Given a create that returns no id, When the block happens, Then it is refused rather than guessed at", async () => {
+  it("Given a create that resolves but a stream that dies, When the block happens, Then it stays blocked on no answer", async () => {
     const mod = await import("./opencode.ts")
     const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
     await mod.default.setup({
@@ -989,7 +1056,7 @@ describe("opencode 2 adapter: human approval", () => {
     } as never)
     const tool = toolHook.mock.calls[0][1] as ApprovalHook
     await expect(tool({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" })).rejects.toThrow(
-      /could not be asked/,
+      /No answer reached the gate/,
     )
   })
 
@@ -1019,10 +1086,10 @@ describe("opencode 2 adapter: human approval", () => {
     expect(create).not.toHaveBeenCalled()
   })
 
-  it("Given a build without the form API, When a policy block happens, Then it is refused as before", async () => {
+  it("Given a build without the form API, When a policy block happens, Then the refusal says why no dialog opened", async () => {
     const hook = await loadV2Hook()
     await expect(hook({ tool: "shell", input: { command: POLICY_COMMAND }, sessionID: "s1" } as never)).rejects.toThrow(
-      /guardrails_violation=0\.90[\s\S]*GUARDRAILS\.md/,
+      /guardrails_violation=0\.90[\s\S]*No approval dialog is available in this plugin context[\s\S]*form API missing/,
     )
   })
 

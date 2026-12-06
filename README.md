@@ -617,7 +617,12 @@ Nothing is written to disk unless you turn on the audit log. With
 file (see [Harness differences](#harness-differences)) with the full command and all scores.
 Verdicts you disagree with can be reviewed there and fed back as training
 data for the next fine-tune. The log holds whatever your commands hold, so
-treat it as sensitive.
+treat it as sensitive. On opencode 2 the same file also carries the approval
+dialog's stage events (`approval-capabilities` at load, then `approval-open`,
+`approval-created` / `approval-create-failed`, and the outcome: `approval-allowed`,
+`approval-denied`, `approval-timeout`, `approval-lost`) — form ids and durations
+only, no command text. When a dialog never appears, that line is what tells you
+whether the plugin context even has the form API and where the exchange stopped.
 
 For OpenCode installation, use the [pinned Git package configuration](#opencode)
 above. Keep code changes in the fork rather than copying runtime files into your
