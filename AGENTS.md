@@ -110,9 +110,29 @@ re-import `core.ts` after setting env.
 - Keep judgment traffic on the configured self-hosted endpoint. Do not add
   vendor fallbacks or put real secrets in source, commands, logs, or output;
   when checking the endpoint by hand, do not print or log the API key.
-- Commit, merge, push, or deploy only when the human asks. For an authorized
-  merge, preserve uncommitted work and use a fast-forward-only merge; do not
-  force-push or reset the working tree.
+- Commit, push, merge, or deploy only when the human asks. Authorization does
+  not waive the branch-and-PR workflow below. Never force-push or reset the
+  working tree to discard existing work.
+
+## Branches, reviews and merges
+
+- Make every repository change on a non-main branch and submit it through a
+  pull request. This includes documentation, AGENTS.md and human-authored
+  policy changes; there are no minor-change exceptions. Protected-file editing
+  restrictions still apply.
+- Never commit directly on main or push directly to main, including through
+  refspecs targeting refs/heads/main. Do not merge a PR branch into local main
+  and push it as a substitute for merging the PR through GitHub.
+- Review the final PR changes before merging. If new commits are added after
+  review, review those changes too. Required GitHub reviews and status checks
+  must be satisfied; do not bypass them or claim an approval was submitted
+  without confirmation.
+- Merge only when the human asks, using GitHub's PR merge action (UI, CLI or
+  API) and a merge method enabled by the repository. There is no
+  fast-forward-only requirement. If the intended method is unclear, ask.
+- Push only explicit non-main branches. After a GitHub merge, synchronize
+  local main from origin without discarding existing work; do not push local
+  main to complete or simulate a PR merge.
 
 ## Gate blocks and local tests
 
