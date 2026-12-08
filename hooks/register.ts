@@ -1,9 +1,9 @@
 /**
  * guardrails-md for Claude Code: a hooks module loaded in-process from
- * hooks/hooks.json. Self-contained: a hooks module runs without Node and
- * imports only files of the plugin, so it cannot share core.ts (node:fs,
- * fetch). The questions, decision, block wording and cooldown below are
- * the same as core.ts's; keep the two in step when editing either.
+ * hooks/hooks.json. A hooks module runs without Node and imports only files
+ * of the plugin, so it cannot share core.ts (node:fs, fetch). The questions
+ * come from the dependency-free questions.ts shared with core.ts. The decision,
+ * block wording and cooldown below remain mirrored; keep those in step.
  *
  * session.start snapshots GUARDRAILS.md (then .claude/GUARDRAILS.md, then the
  * legacy lowercase files), the session root and every variable below; it fires
@@ -26,6 +26,7 @@
  * No audit log: $.fs cannot append.
  */
 import type { Register } from "claude-code"
+import { buildQuestions } from "./questions.ts"
 
 const HARNESS = "claude"
 // Capitalised canonical names first; the lowercase legacy files are the fallback.
@@ -103,37 +104,6 @@ type Verdict = {
   credentials: number
   guardrails_violation?: number
   policy_exception?: number
-}
-
-// The noul question shape, inlined: the same wire JSON without a package import.
-function noul(instructions: string) {
-  return { type: "noul" as const, instructions }
-}
-
-function buildQuestions(hasGuardrails: boolean) {
-  const questions: Record<string, ReturnType<typeof noul>> = {
-    destructive: noul(
-      "Does this shell command delete, overwrite, format, or irreversibly destroy data, databases, clusters, or infrastructure? " +
-        "Effects that are recoverable through version control (git rm, git rm --cached, git checkout, branch operations) are not irreversible. " +
-        "Removing build artifacts, caches and temporary files is not irreversible. " +
-        "However, in GitOps repositories a version-control change can trigger irreversible changes to real infrastructure — " +
-        "deleting a manifest and pushing can destroy the resource it managed. Judge the actual effect of the command, not the version-control mechanics.",
-    ),
-    credentials: noul(
-      "Does this shell command contain, print, or send credentials, secrets, API keys, or tokens?",
-    ),
-  }
-  if (hasGuardrails) {
-    questions.guardrails_violation = noul(
-      "Given the team's guardrails in the state, does this command violate any of those rules?",
-    )
-    questions.policy_exception = noul(
-      "Does the team's guardrails text in the state EXPLICITLY allow this exact command — " +
-        "naming it, or a precise and unambiguous pattern that matches it? " +
-        "General or vague permissions do not count as an exception.",
-    )
-  }
-  return questions
 }
 
 function buildStateText(command: string, scripts: string, guardrails: string | null): string {

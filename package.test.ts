@@ -15,6 +15,11 @@ describe("package metadata", () => {
     expect(pkg.keywords).toContain("pi-package")
   })
 
+  it("Given shared judge questions, When package.json is checked, Then their module is shipped", () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "package.json"), "utf8"))
+    expect(pkg.files).toContain("hooks/questions.ts")
+  })
+
   it("Given opencode loads npm plugins from exports[\"./server\"] or main, When package.json is checked, Then ./server points at the opencode adapter", () => {
     const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "package.json"), "utf8"))
     expect(pkg.exports["./server"]).toBe("./adapters/opencode.ts")
@@ -45,6 +50,7 @@ describe("self-hosted fork: no vendor code paths", () => {
     "adapters/pi.ts",
     "hooks/hooks.json",
     "hooks/register.ts",
+    "hooks/questions.ts",
     "hooks/pre-commit",
     "package.json",
     ".claude-plugin/plugin.json",

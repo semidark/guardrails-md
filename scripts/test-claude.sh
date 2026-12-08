@@ -7,6 +7,6 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 mkdir "$dir/.claude-plugin" "$dir/hooks"
 cp "$root/.claude-plugin/plugin.json" "$dir/.claude-plugin/"
-cp "$root/hooks/hooks.json" "$root/hooks/register.ts" "$dir/hooks/"
+cp "$root/hooks/hooks.json" "$root/hooks/register.ts" "$root/hooks/questions.ts" "$dir/hooks/"
 cp "$root"/test/claude/*.test.ts "$dir/hooks/"
 claude plugin test "$dir"

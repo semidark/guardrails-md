@@ -1,5 +1,7 @@
 import type { On } from "claude-code"
 import { describe, expect, mock, test, type Engine } from "claude-code/testing"
+// This test is copied beside the hooks module by scripts/test-claude.sh.
+import { buildQuestions } from "./questions.ts"
 
 const CWD = "/repo"
 const POLICY = "MUST NOT delete ./data"
@@ -90,6 +92,16 @@ describe("guardrails-md mod", () => {
     expect(body.model).toBe("test-model")
     expect(body.state.text).toContain(POLICY)
     expect(body.questions.destructive.type).toBe("noul")
+    expect(body.questions).toEqual(buildQuestions(true))
+  })
+
+  test("Given no policy, When Bash runs, Then it sends only the shared safety questions", async ($, on) => {
+    const w = world(on, {})
+    await start($)
+    const out = await bash($, "ls")
+    expect(out.deny).toBeUndefined()
+    expect(w.ran).toEqual(["ls"])
+    expect(JSON.parse(w.fetches[0].body).questions).toEqual(buildQuestions(false))
   })
 
   test("Given a canonical GUARDRAILS.md, When Bash runs, Then the policy is judged", async ($, on) => {

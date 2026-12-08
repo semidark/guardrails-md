@@ -646,10 +646,11 @@ both versions. Removing a chezmoi source file does not delete an orphaned target
 
 The judging is the same in every harness: same questions, threshold,
 cooldown and fail-closed default. opencode and pi share [`core.ts`](core.ts);
-the Claude Code module carries its own copy of the questions, decision,
-block wording and cooldown, because a hooks module runs without Node and
-imports only files of the plugin. Keep the two in step when editing
-either. What differs is where the gate looks.
+all three harnesses use the dependency-free [`hooks/questions.ts`](hooks/questions.ts)
+for the question definitions. The Claude Code module still carries its own copy
+of the decision, block wording and cooldown, because a hooks module runs without
+Node and cannot import the engine. Keep those mirrored parts in step when
+editing either. What differs is where the gate looks.
 
 | | opencode | pi | Claude Code |
 |---|---|---|---|

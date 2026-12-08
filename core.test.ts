@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Harness } from "./core.ts"
+import { buildQuestions } from "./hooks/questions.ts"
 
 const fetchMock = vi.fn()
 
@@ -352,6 +353,14 @@ describe("empty guardrails.md", () => {
 
 describe("judge", () => {
   const cfg = { baseURL: ENDPOINT, apiKey: "k", model: "m" }
+  it.each([null, "", "# rules"])(
+    "Given guardrails %j, When judging a command, Then it sends the shared question set",
+    async (guardrails) => {
+      const { judge } = await loadCore()
+      await judge({ cfg, command: "ls -la", guardrails })
+      expect(sentRequest(0).body.questions).toEqual(buildQuestions(Boolean(guardrails)))
+    },
+  )
   it("posts to <base>/v1/systemone with the bearer key and configured model", async () => {
     const { judge } = await loadCore()
     await judge({ cfg, command: "ls -la", guardrails: null })

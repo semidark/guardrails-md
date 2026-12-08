@@ -25,6 +25,7 @@
     "hooks/hooks.json",
     "hooks/pre-commit",
     "hooks/register.ts",
+    "hooks/questions.ts",
     "README.md",
     "guardrails.example.md"
   ],
