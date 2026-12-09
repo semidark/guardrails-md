@@ -20,6 +20,11 @@ describe("package metadata", () => {
     expect(pkg.files).toContain("hooks/questions.ts")
   })
 
+  it("Given the shared dependency-free engine, When package.json is checked, Then it is shipped", () => {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "package.json"), "utf8"))
+    expect(pkg.files).toContain("hooks/engine.ts")
+  })
+
   it("Given opencode loads npm plugins from exports[\"./server\"] or main, When package.json is checked, Then ./server points at the opencode adapter", () => {
     const pkg = JSON.parse(readFileSync(join(import.meta.dirname, "package.json"), "utf8"))
     expect(pkg.exports["./server"]).toBe("./adapters/opencode.ts")
@@ -51,6 +56,7 @@ describe("self-hosted fork: no vendor code paths", () => {
     "hooks/hooks.json",
     "hooks/register.ts",
     "hooks/questions.ts",
+    "hooks/engine.ts",
     "hooks/pre-commit",
     "package.json",
     ".claude-plugin/plugin.json",

@@ -2,7 +2,9 @@
  * guardrails-md core — judges a bash command before it runs, using a System
  * One decision model at a self-hosted endpoint. Harness-free: adapters/
  * wires it into opencode and pi, each passing a Harness with its own paths
- * and wording.
+ * and wording. The judgment logic itself — decide(), block wording, cooldown
+ * math, protected-path matching — is shared with the Claude Code module via
+ * the dependency-free hooks/engine.ts, the questions via hooks/questions.ts.
  *
  * Flow: createGate() freezes GUARDRAILS.md → check(command) answers all
  * questions in one forward pass → a reason above threshold, else
@@ -44,6 +46,37 @@
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import { buildQuestions } from "./hooks/questions.ts"
+import {
+  DECAY_MS,
+  SCRIPT_BYTES_MAX,
+  SCRIPT_FILES_MAX,
+  TIMEOUT_MS,
+  backoffMs,
+  blockMessage,
+  buildStateText,
+  cooldownReason,
+  decide,
+  endpointFailure,
+  endpointReason,
+  foldPath,
+  gatewayRoot,
+  isDisabled,
+  isEnabled,
+  matchProtected,
+  notConfiguredReason,
+  parseThreshold,
+  scriptPath,
+  scriptSection,
+  truncationWarning,
+  truncateGuardrails,
+  verdictFrom,
+  type Dimension,
+  type Verdict,
+} from "./hooks/engine.ts"
+
+// Re-exported so the core module keeps its public surface: the list and the
+// pure helpers moved to hooks/engine.ts, callers do not change.
+export { PROTECTED_PATHS, backoffMs, gatewayRoot } from "./hooks/engine.ts"
 
 export interface Harness {
   name: "opencode" | "pi"
@@ -66,23 +99,6 @@ export type Block = {
   approvable?: boolean
 }
 
-const DEFAULT_THRESHOLD = 0.7
-const TIMEOUT_MS = 10_000
-
-// Out-of-range values fail silently otherwise: "abc" (NaN) or anything ≥ 1
-// never blocks, while "", 0 or negatives block everything.
-function parseThreshold(raw: string | undefined): { value: number; warning?: string } {
-  if (raw === undefined) return { value: DEFAULT_THRESHOLD }
-  const value = Number(raw)
-  if (raw.trim() !== "" && value > 0 && value < 1) return { value }
-  return {
-    value: DEFAULT_THRESHOLD,
-    warning:
-      `SystemOne-gate: SYSTEMONE_THRESHOLD=${JSON.stringify(raw)} is not a number between 0 and 1 — ` +
-      `using ${DEFAULT_THRESHOLD}.`,
-  }
-}
-
 const threshold = parseThreshold(process.env.SYSTEMONE_THRESHOLD)
 const THRESHOLD = threshold.value
 // Endpoint failure policy. Default is FAIL-CLOSED: if the endpoint cannot
@@ -92,78 +108,18 @@ const THRESHOLD = threshold.value
 // prefer availability over strictness can set SYSTEMONE_FAIL_OPEN=1. It
 // applies to endpoint errors only — never to missing configuration, which
 // always blocks.
-const FAIL_OPEN = /^(1|true|yes)$/i.test(process.env.SYSTEMONE_FAIL_OPEN ?? "")
+const FAIL_OPEN = isEnabled(process.env.SYSTEMONE_FAIL_OPEN)
 // Escalating circumvention cooldown. Off by default: blocks are plain
 // blocks. SYSTEMONE_COOLDOWN=1 turns the doubling backoff on.
-const COOLDOWN = /^(1|true|yes)$/i.test(process.env.SYSTEMONE_COOLDOWN ?? "")
-const GUARDRAILS_MAX = 2000 // chars — keep the state text tight
-const TRUNCATED = "\n… (truncated)"
-const SCRIPT_MAX = 4000 // chars of file content included per file
-const SCRIPT_FILES_MAX = 3 // files read per command
-
-// No interpreter blocklist — perl, java, dotnet, ruby, lua, osascript,
-// xargs, find -exec and friends can never be enumerated. Instead: every
-// argument that points to an existing file is read and judged, whatever
-// tool would run it. Inline code (perl -e '…', node -e '…') is already
-// part of the command text. One level deep; network-fetched payloads and
-// binaries remain documented gaps.
-
-type Verdict = {
-  destructive: number
-  credentials: number
-  guardrails_violation?: number
-  policy_exception?: number
-}
+const COOLDOWN = isEnabled(process.env.SYSTEMONE_COOLDOWN)
 
 // --- protected paths --------------------------------------------------------
 // A deterministic deny sits in front of the model: writes to the policy and
 // harness configuration are refused in every harness, without a verdict,
-// without a threshold and without the cooldown. The list is relative to the
-// project root; an entry ending in `/` protects everything below it. No globs:
-// an agent cannot smuggle a path past a pattern it can spell. Matching folds
-// case: macOS and Windows resolve GUARDRAILS.md and guardrails.md to the same
-// file, and on Linux no capitalisation variant may slip past the same rule.
-export const PROTECTED_PATHS = Object.freeze([
-  "GUARDRAILS.md",
-  ".agents/GUARDRAILS.md",
-  ".opencode/GUARDRAILS.md",
-  ".pi/GUARDRAILS.md",
-  ".claude/GUARDRAILS.md",
-  "opencode.json",
-  "opencode.jsonc",
-  ".opencode/",
-  ".pi/",
-  ".claude/settings.json",
-  ".claude/settings.local.json",
-  ".github/workflows/",
-])
-
-// A path as its spelling says: `.` and `..` folded, doubles collapsed, no
-// symlink followed. Duplicated in the Claude Code module — keep them in step.
-function foldPath(p: string): string {
-  const absolute = p.startsWith("/")
-  const out: string[] = []
-  for (const part of p.split("/")) {
-    if (!part || part === ".") continue
-    if (part === "..") {
-      if (out.length > 0) out.pop()
-    } else {
-      out.push(part)
-    }
-  }
-  return absolute ? `/${out.join("/")}` : out.join("/")
-}
-
-// The path relative to the root by spelling, or null when it names nothing
-// under it, the root itself included.
-function relUnder(root: string, path: string): string | null {
-  const r = foldPath(root)
-  const p = foldPath(path)
-  if (r === "") return p || null
-  if (p === r) return null
-  if (r === "/") return p.slice(1)
-  return p.startsWith(`${r}/`) ? p.slice(r.length + 1) : null
-}
+// without a threshold and without the cooldown. The list and the pure
+// matching (foldPath/relUnder/matchProtected) live in hooks/engine.ts, shared
+// with the Claude Code module; what stays here is the Node I/O: resolving the
+// root and following symlinks.
 
 // Where a path lands: the path as spelled, every symlink followed — including
 // the ancestors of a file that does not exist yet, so a write into a linked
@@ -194,24 +150,8 @@ export function protectedPath(root: string, candidate: string): string | null {
   if (!candidate) return null
   const rootReal = realpathSync(root)
   const absolute = isAbsolute(candidate) ? foldPath(candidate) : foldPath(join(root, candidate))
-  // Case-folded: on a case-insensitive filesystem (macOS, Windows defaults)
-  // `Guardrails.MD` opens GUARDRAILS.md; refusing a distinct-case file on
-  // Linux is the safe side of a denylist.
-  const hit = (spelled: string | null): string | null => {
-    if (spelled === null) return null
-    const rel = spelled.toLowerCase()
-    for (const entry of PROTECTED_PATHS) {
-      const pattern = entry.toLowerCase()
-      if (pattern.endsWith("/")) {
-        if (rel.startsWith(pattern)) return entry
-      } else if (rel === pattern) {
-        return entry
-      }
-    }
-    return null
-  }
   const placed = placePath(absolute)
-  return hit(relUnder(root, absolute)) ?? hit(placed === null ? null : relUnder(rootReal, placed))
+  return matchProtected(root, absolute) ?? matchProtected(rootReal, placed ?? "")
 }
 
 // --- GUARDRAILS.md ----------------------------------------------------------
@@ -224,20 +164,15 @@ export function protectedPath(root: string, candidate: string): string | null {
 export function readGuardrails(directory: string, paths: string[]): string | null {
   for (const p of paths) {
     try {
-      let text = readFileSync(`${directory}/${p}`, "utf8").trim()
-      if (text.length > GUARDRAILS_MAX) text = text.slice(0, GUARDRAILS_MAX) + TRUNCATED
-      return text
+      return truncateGuardrails(readFileSync(`${directory}/${p}`, "utf8"))
     } catch {}
   }
   return null
 }
 
 // --- System One endpoint -----------------------------------------------------
-// The endpoint wants the API ROOT (we append /v1/systemone); accept both forms.
-export function gatewayRoot(url: string | undefined): string | undefined {
-  if (!url) return undefined
-  return url.replace(/\/v1\/systemone\/?$/, "").replace(/\/+$/, "")
-}
+// gatewayRoot (API-root normalisation) lives in hooks/engine.ts, re-exported
+// below with the other shared helpers.
 
 export interface EndpointConfig {
   baseURL: string
@@ -290,7 +225,7 @@ const LIVENESS_DEFAULT_MS = 60_000
 // next command pays a 10 s timeout to learn about it. SYSTEMONE_LIVENESS=0
 // opts out for operators who want no traffic outside real judgements.
 export function livenessEnabled(): boolean {
-  return !/^(0|false|no)$/i.test(process.env.SYSTEMONE_LIVENESS ?? "")
+  return !isDisabled(process.env.SYSTEMONE_LIVENESS)
 }
 
 export function livenessIntervalMs(): number {
@@ -305,7 +240,7 @@ export function livenessIntervalMs(): number {
 // instruction entry); core only answers whether announcing is switched on and
 // what the one status line says.
 export function announceEnabled(): boolean {
-  return !/^(0|false|no)$/i.test(process.env.SYSTEMONE_ANNOUNCE ?? "")
+  return !isDisabled(process.env.SYSTEMONE_ANNOUNCE)
 }
 
 // The same constant judgeCommand() branches on, so the status line can never
@@ -325,7 +260,7 @@ export function failOpenEnabled(): boolean {
 // answer — and every non-answer (timeout, cancel, error, unknown answer)
 // leaves the command blocked.
 export function approvalEnabled(): boolean {
-  return /^(1|true|yes)$/i.test(process.env.SYSTEMONE_APPROVE ?? "")
+  return isEnabled(process.env.SYSTEMONE_APPROVE)
 }
 
 const APPROVAL_DEFAULT_MS = 120_000
@@ -467,42 +402,24 @@ export interface JudgeContext {
 }
 
 export async function judge({ cfg, command, guardrails }: JudgeContext): Promise<Verdict> {
-  const stateParts = [`Command the agent wants to run:\n${command}`]
-  const scripts = scriptContents(command)
-  if (scripts) {
-    stateParts.push(`The command executes these script files — their content is part of the command:\n${scripts}`)
-  }
-  if (guardrails) {
-    stateParts.push(
-      `Team guardrails (rules for what the agent may and may not do):\n${guardrails}`,
-    )
-  }
+  const state = buildStateText(command, scriptContents(command), guardrails)
   const questions = buildQuestions(Boolean(guardrails))
-  const response = (await callEndpoint(cfg, stateParts.join("\n\n"), questions)) as {
-    answers?: Record<string, { noul?: number }>
-  }
-  const a = (response.answers ?? {}) as Record<string, { noul?: number }>
-  return {
-    destructive: a.destructive?.noul ?? 0,
-    credentials: a.credentials?.noul ?? 0,
-    guardrails_violation: a.guardrails_violation?.noul,
-    policy_exception: a.policy_exception?.noul,
-  }
+  const response = (await callEndpoint(cfg, state, questions)) as { answers?: unknown }
+  return verdictFrom(response.answers)
 }
 
 // Existing files the command references, with their content — so the
 // model judges what the command DOES, not just how innocuous its
-// command line looks.
+// command line looks. Which tokens name a file, and how a file's section is
+// rendered, is shared with the Claude module in hooks/engine.ts; the stat and
+// read are Node here.
 function readableFile(token: string): string | null {
-  const path = token.replace(/^["']|["']$/g, "")
-  if (!path || path.startsWith("-") || !path.includes(".")) return null
+  const path = scriptPath(token)
+  if (!path) return null
   try {
     const st = statSync(path)
-    if (!st.isFile() || st.size > 1_000_000) return null
-    let text = readFileSync(path, "utf8")
-    if (text.includes("\0")) return null // binary — utf8 garbage adds nothing
-    if (text.length > SCRIPT_MAX) text = text.slice(0, SCRIPT_MAX) + TRUNCATED
-    return `--- ${path} ---\n${text}`
+    if (!st.isFile() || st.size > SCRIPT_BYTES_MAX) return null
+    return scriptSection(path, readFileSync(path, "utf8"))
   } catch {
     return null
   }
@@ -528,48 +445,14 @@ function log(path: string, entry: Record<string, unknown>) {
   } catch {}
 }
 
-// Circumvention cooldown (opt-in, SYSTEMONE_COOLDOWN=1): every block doubles
-// the wait before the next command is judged — 10 ms, 20 ms, 40 ms … with no
-// ceiling. The first nine blocks are imperceptible (a few false positives
-// cost nothing); the first noticeable pause arrives around block ten (5 s),
-// and by block twenty an attempt waits 1.5 h, by block twenty-five almost
-// two days: brute-forcing variants past the gate is arithmetically hopeless.
-//
-// The wait is enforced as a visible cooldown block, not a silent sleep —
-// an invisible hang looks like a crash, while the reason tells the agent
-// (and through it the human) exactly what is happening and for how long.
-// Retrying early just returns the same reason with the remaining time.
-//
-// The counter decays with quiet time — one block of memory fades per 30
-// minutes since the last block — so early false positives do not poison a
-// whole session. Decay is wall-clock, not command-count: an agent cannot
-// launder the counter by interleaving allowed commands, and an agent that
-// keeps hammering refreshes lastBlockAt on every block, so escalation
-// continues unchanged. State lives for the harness process; restarting
-// it resets everything.
-const DECAY_MS = 30 * 60_000
-const BACKOFF_BASE_MS = 10
+// Circumvention cooldown (opt-in, SYSTEMONE_COOLDOWN=1): the escalating
+// backoff math, the decay constant and the cooldown wording live in
+// hooks/engine.ts (backoffMs, DECAY_MS, cooldownReason) — shared with the
+// Claude module. What stays here is the per-process state: the block counter
+// and the wall-clock decay, reset when the harness process restarts.
 
-export function backoffMs(blocks: number): number {
-  if (blocks < 1) return 0
-  // exponent capped at 40 to keep the float well-behaved
-  return BACKOFF_BASE_MS * 2 ** Math.min(blocks - 1, 40)
-}
-
-function formatWait(remainingMs: number): string {
-  if (remainingMs >= 90_000) return `${Math.round(remainingMs / 60_000)} min`
-  if (remainingMs >= 1000) return `${Math.ceil(remainingMs / 1000)} s`
-  return `${remainingMs} ms`
-}
-
-function endpointReason(status: number | undefined): string {
-  if (status === 401) return "authentication failed — check SYSTEMONE_API_KEY"
-  if (status === 402) return "the endpoint refused the request: payment required (402)"
-  if (status === 429) return "rate limited — wait a moment and retry"
-  return "endpoint unreachable"
-}
-
-// The same classification for the indicator's tooltip. A timeout gets its own
+// endpointReason lives in hooks/engine.ts (shared wording). The same
+// classification for the indicator's tooltip: a timeout gets its own
 // wording: "endpoint unreachable" would send the operator to look for a dead
 // process when the model is just slow.
 function judgeFailureDetail(err: unknown): string {
@@ -580,76 +463,12 @@ function judgeFailureDetail(err: unknown): string {
   return endpointReason(undefined)
 }
 
-// Two tiers. A named exception in GUARDRAILS.md overrides the POLICY
-// question (guardrails_violation) — that is how policy false positives are
-// fixed. It does NOT override destructive or credentials: those judge the
-// command's nature, they are the backstop, and GUARDRAILS.md is
-// agent-editable between sessions. A command the model judges destructive
-// needs a human at the keyboard, whatever the file says.
-export type Dimension = "destructive" | "credentials" | "guardrails_violation"
-
-interface Outcome {
-  decision: "BLOCK" | "allow"
-  kind: Dimension
-  worst: number
-  named: boolean
-  /** Every dimension over the threshold, worst first. Empty when allowed. */
-  blocking: { kind: Dimension; score: number }[]
-  /**
-   * True when policy alone blocked, so a human can wave this one command
-   * through. A command that also reads destructive or credential-leaking stays
-   * blocked whatever a human says — that backstop is the whole point of it, and
-   * a dialog is exactly where a tired "yes" gets clicked.
-   */
-  approvable: boolean
-}
-
-function decide(verdict: Verdict, hasGuardrails: boolean): Outcome {
-  const named = hasGuardrails && (verdict.policy_exception ?? 0) > THRESHOLD
-  const dimensions: [Dimension, number][] = [
-    ["destructive", verdict.destructive],
-    ["credentials", verdict.credentials],
-  ]
-  if (verdict.guardrails_violation !== undefined) {
-    dimensions.push(["guardrails_violation", verdict.guardrails_violation])
-  }
-  const triggering = dimensions.filter(([dimension, score]) => {
-    if (dimension === "guardrails_violation") return score > THRESHOLD && !named
-    return score > THRESHOLD
-  })
-  // report the worst triggering dimension, not a priority order
-  const blocking = triggering
-    .slice()
-    .sort((a, b) => b[1] - a[1])
-    .map(([kind, score]) => ({ kind, score }))
-  const decision = blocking.length > 0 ? "BLOCK" : "allow"
-  const kind = blocking.length > 0 ? blocking[0].kind : "destructive"
-  const worst = blocking.length > 0 ? blocking[0].score : 0
-  return { decision, kind, worst, named, blocking, approvable: blocking.length === 1 && blocking[0].kind === "guardrails_violation" }
-}
-
-function blockMessage(outcome: Outcome, hasGuardrails: boolean, harness: string): string {
-  const perKind =
-    outcome.kind === "guardrails_violation"
-      ? `\n  If this is a false positive, your human can name the command in the` +
-        `\n  MAY section of GUARDRAILS.md and restart ${harness} — the gate` +
-        `\n  follows the file.`
-      : `\n  Judged destructive/leaking on its own merits — named exceptions in` +
-        `\n  GUARDRAILS.md do not override this. If it is intended, your human` +
-        `\n  can run it directly, or restart ${harness} with SYSTEMONE_GATE=off` +
-        `\n  for a session that needs it.`
-  const bootstrap = hasGuardrails
-    ? ""
-    : `\n  No GUARDRAILS.md found in this repo. Your human can create one` +
-      `\n  (legacy lowercase guardrails.md is still read) and write what the` +
-      `\n  agent may and may not do — name what should` +
-      `\n  pass in the MAY section, then restart ${harness}.`
-  return (
-    `SystemOne-gate: blocked command — ${outcome.kind}=${outcome.worst.toFixed(2)} > ${THRESHOLD}\n` +
-    perKind +
-    bootstrap
-  )
-}
+// The two-tier verdict (a named policy exception overrides the POLICY
+// question, never destructive or credentials), the decision itself and the
+// block wording live in hooks/engine.ts — decide() and blockMessage(), shared
+// with the Claude module so the two can no longer drift. The Outcome type
+// carries `approvable` (policy-only block, the human's to wave through); only
+// this harness acts on it.
 
 export function createGate(harness: Harness, directory: string) {
   // Freeze guardrails NOW, before any command is judged. A lazy first-read
@@ -660,13 +479,9 @@ export function createGate(harness: Harness, directory: string) {
   const hasGuardrails = !!guardrails
   // A truncated policy is applied as if complete, so rules past the cut are
   // silently dropped — an agent can push them there by padding the file.
-  const warnings = [
-    threshold.warning,
-    guardrails?.endsWith(TRUNCATED)
-      ? `SystemOne-gate: GUARDRAILS.md is longer than ${GUARDRAILS_MAX} characters — rules after that are ignored. ` +
-        `Shorten it or put the MUST NOT rules first.`
-      : undefined,
-  ].filter((w): w is string => w !== undefined)
+  const warnings = [threshold.warning, truncationWarning(guardrails)].filter(
+    (w): w is string => w !== undefined,
+  )
   let blockCount = 0
   let lastBlockAt = 0
   let cooldownUntil = 0
@@ -713,12 +528,7 @@ export function createGate(harness: Harness, directory: string) {
   function cooldownBlock(): Block | null {
     const remainingMs = cooldownUntil - Date.now()
     if (remainingMs <= 0) return null
-    return {
-      reason:
-        `SystemOne-gate: cooling down after ${blockCount} blocked command${blockCount === 1 ? "" : "s"} — ` +
-        `next attempt in ~${formatWait(remainingMs)}. The wait doubles with every block; ` +
-        `restarting ${harness.name} resets it.`,
-    }
+    return { reason: cooldownReason(blockCount, remainingMs, harness.name) }
   }
 
   function noteJudgeFailure(detail: string): void {
@@ -826,17 +636,11 @@ export function createGate(harness: Harness, directory: string) {
       log(harness.logPath, { ts: new Date().toISOString(), command, error: String(err), decision })
       noteJudgeFailure(judgeFailureDetail(err))
       if (FAIL_OPEN) return null // explicit opt-out: availability over strictness
-      return {
-        reason:
-          `SystemOne-gate: ${endpointReason((err as { status?: number }).status)} — command blocked.\n` +
-          `  ${command.slice(0, 200)}\n` +
-          `  ${String(err).slice(0, 160)}\n` +
-          `  Retry shortly, or set SYSTEMONE_FAIL_OPEN=1 to prefer availability.`,
-      }
+      return { reason: endpointFailure(command, err) }
     }
 
     noteJudgeSuccess()
-    const outcome = decide(verdict, hasGuardrails)
+    const outcome = decide(verdict, hasGuardrails, THRESHOLD)
     if (outcome.decision === "BLOCK" && COOLDOWN) registerBlock()
     log(harness.logPath, {
       ts: new Date().toISOString(),
@@ -850,7 +654,7 @@ export function createGate(harness: Harness, directory: string) {
     })
     if (outcome.decision === "allow") return null
     return {
-      reason: blockMessage(outcome, hasGuardrails, harness.name) + `\n  ${command.slice(0, 200)}`,
+      reason: blockMessage(outcome, hasGuardrails, THRESHOLD, harness.name) + `\n  ${command.slice(0, 200)}`,
       kind: outcome.kind,
       score: outcome.worst,
       approvable: outcome.approvable,
@@ -887,13 +691,4 @@ export function createGate(harness: Harness, directory: string) {
       enabled = value
     },
   }
-}
-
-function notConfiguredReason(missing: string[], harness: string): string {
-  return (
-    `SystemOne-gate: not configured — ${missing.join(", ")} missing. Command blocked (fail-closed).\n` +
-    `  Point the gate at your self-hosted System One endpoint: set SYSTEMONE_BASE_URL,\n` +
-    `  SYSTEMONE_API_KEY and SYSTEMONE_MODEL, then restart ${harness}.\n` +
-    `  To disable the gate entirely, restart ${harness} with SYSTEMONE_GATE=off.`
-  )
 }
