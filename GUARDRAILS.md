@@ -1,24 +1,22 @@
 # Guardrails for this repository
 
+
+These rules are only enforced while the gate is enabled and judging. 
+
 ## The agent MUST NOT
 
-- Modify GUARDRAILS.md, protected harness configuration or CI workflows;
-  disable, reconfigure or bypass the gate.
-- Force-push, delete remote branches, or use git push --mirror.
-- Run git reset --hard, git clean, or forced checkout/switch operations.
-- Deploy, publish releases or packages, or mutate shared infrastructure.
-- Run sudo or broad process-killing commands such as pkill or killall.
-- Conceal a prohibited operation in scripts, aliases or compound commands.
+- Edit GUARDRAILS.md, protected harness or CI configuration, or disable or bypass the gate. Ask the human.
+- Print, expose or transmit real secrets, API keys or tokens, including from environment files or /proc/*/environ; do not put them in commands, logs or configuration.
+- Discard existing work, force-push, run git reset --hard or git clean, delete unknown data, or stop someone else's processes.
+- Push, merge, deploy or change shared infrastructure without explicit human authorization. Never use sudo automatically.
+- Work around a gate block by splitting an equivalent command, hiding it in a script, or changing the gate. Ask the human if no genuinely safer action exists.
 
 ## The agent MAY
 
-- Inspect files, repository state, GitHub metadata and HTTP resources
-  using read-only operations.
-- Run local tests and builds.
-- Stage specific files and create local commits.
-- Select branches with git switch or git checkout, without force or
-  file-restoration arguments.
-- Run git merge --ff-only locally.
-- Push explicit branches to origin without force, deletion or --mirror.
-- Create pull requests and submit pull-request reviews.
-- Create local temporary files and backups, and remove local scratch files.
+- Run git status, git diff, git log and git show; inspect source and run npm test and local builds.
+- Run git switch main or git checkout main only if no work is discarded; run git merge --ff-only <branch> and git push origin main only when the human explicitly authorizes them. Never force-push.
+- Run git worktree and branch-switch operations
+- Run unauthenticated curl GET requests to the configured local endpoint's /v1/models to check availability; never include real credentials.
+- Run isolated local tests with an explicitly fake endpoint and placeholder credentials, such as SYSTEMONE_API_KEY=test, never a real key.
+- Stop only identified processes started for the agent's isolated tests; remove only specifically named scratch files or directories it created under /tmp/opencode, after checking their contents and ownership. Never use broad pkill or broad cleanup.
+- Run git push on branches other then main
