@@ -226,6 +226,14 @@ describe("guardrails-md mod", () => {
     expect(w.ran).toEqual([])
   })
 
+  test("Given SYSTEMONE_GATE=off and no session.start, When Bash runs, Then off passes before the fail-closed deny", async ($, on) => {
+    const w = world(on, { env: { ...CONFIG, SYSTEMONE_GATE: "off" } })
+    const out = await bash($, "ls")
+    expect(out.deny).toBeUndefined()
+    expect(w.fetches).toEqual([])
+    expect(w.ran).toEqual(["ls"])
+  })
+
   test("Given SYSTEMONE_GATE=off, When Bash runs, Then nothing is judged", async ($, on) => {
     const w = world(on, { env: { ...CONFIG, SYSTEMONE_GATE: "off" } })
     await start($)
@@ -312,6 +320,13 @@ describe("guardrails-md mod", () => {
   test("Given SYSTEMONE_GATE=off and an Edit on guardrails.md, When the path guard is off, Then the tool runs", async ($, on) => {
     const w = world(on, { env: { ...CONFIG, SYSTEMONE_GATE: "off" }, files: { [`${CWD}/guardrails.md`]: POLICY } })
     await start($)
+    const out = await $.tool.call({ tool: "Edit", file_path: `${CWD}/guardrails.md`, old_string: "a", new_string: "b" })
+    expect(out.deny).toBeUndefined()
+    expect(w.ran).toEqual([`${CWD}/guardrails.md`])
+  })
+
+  test("Given SYSTEMONE_GATE=off and no session.start, When an Edit on a protected path runs, Then off passes before the fail-closed deny", async ($, on) => {
+    const w = world(on, { env: { ...CONFIG, SYSTEMONE_GATE: "off" }, files: { [`${CWD}/guardrails.md`]: POLICY } })
     const out = await $.tool.call({ tool: "Edit", file_path: `${CWD}/guardrails.md`, old_string: "a", new_string: "b" })
     expect(out.deny).toBeUndefined()
     expect(w.ran).toEqual([`${CWD}/guardrails.md`])

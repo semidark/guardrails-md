@@ -255,10 +255,13 @@ refuse:
   (`adapters/opencode-gui.cjs`), with the same confirmation before disabling.
   The Desktop extension API is experimental, so check the indicator after an
   OpenCode update.
-- Off is a full disable of this plugin: nothing is judged and protected files
-  (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.) are no longer refused
-  either. It is deliberately independent of the endpoint and the configuration —
-  if the judge is broken or misconfigured, you can still turn it off.
+- **Off means off.** Off is a full disable of this plugin: nothing is judged
+  and protected files (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.)
+  are no longer refused either — and the agent is told exactly that in its
+  status line, so no policy text keeps it holding itself back while you have
+  disabled the gate. It is deliberately independent of the endpoint and the
+  configuration — if the judge is broken or misconfigured, you can still turn
+  it off.
 - The switch lives in memory and resets to enabled when opencode restarts. For
   a permanent off, set `SYSTEMONE_GATE=off` in the environment instead.
 - The gate blocks agent commands that attempt to reach the switch over the
@@ -313,8 +316,8 @@ healthy included — and states what actually happens to commands:
 | Situation | What the agent reads |
 | --- | --- |
 | Judging, endpoint ok | every shell command is judged; refusals arrive as tool errors |
-| You turned the gate off | nothing is judged and protected-file checks are skipped — do not assume one was reviewed |
-| `SYSTEMONE_GATE=off` | nothing is enforced for this process, protected files included |
+| You turned the gate off | the human disabled all enforcement for this project — commands run unjudged, protected-file checks are inactive, the human owns what happens while it is off |
+| `SYSTEMONE_GATE=off` | the human disabled all enforcement for this process — commands run unjudged, protected-file checks are inactive |
 | Last endpoint check or judgement failed (default) | commands still attempt judging; a failed judgement blocks its command (fail-closed) — do not retry in a loop |
 | Last endpoint check or judgement failed + `SYSTEMONE_FAIL_OPEN=1` | commands still attempt judging; a failed judgement lets its command run **unjudged** (fail-open) |
 | `SYSTEMONE_*` incomplete | every command is blocked (fail-closed) |
@@ -323,7 +326,10 @@ The wording follows what the gate actually enforces: the gate being off while
 the endpoint is down says "not judged", not "blocked". Cached endpoint health
 describes a
 past failure, not whether the next command will be judged. Commands still
-attempt judging, and a successful judgement clears the error.
+attempt judging, and a successful judgement clears the error. The two off
+lines say positively that the human disabled **all** enforcement and owns
+what happens while it is off — the agent must not keep honouring the
+protected-file rules from its policy text while the gate stands down.
 
 The line never contains a command or a key. `SYSTEMONE_ANNOUNCE=0` stops further
 writes; entries already attached to old sessions stay with them. A rejected
@@ -356,7 +362,9 @@ python3 ~/.git-hooks/guardrails-pre-commit || exit 1
 
 Same env config as the plugin. Fail-closed by default: missing configuration
 or an unreachable endpoint blocks the commit — retry, or set
-`SYSTEMONE_FAIL_OPEN=1` for endpoint failures.
+`SYSTEMONE_FAIL_OPEN=1` for endpoint failures. `SYSTEMONE_GATE=off` disables
+the hook entirely. The runtime toggle is per-process and cannot reach a git
+hook: the hook's only off switch is the environment.
 
 ## Why a model and not a regex
 
@@ -434,6 +442,9 @@ SystemOne-gate: protected file — GUARDRAILS.md
   Policy and harness configuration are edited by your human, not the agent.
   Ask them to make the change and restart opencode.
 ```
+
+When the human disables the gate — either off switch — this refusal is
+skipped too: off means off, and the agent's own status line says so.
 
 Why this list: the gate freezes `GUARDRAILS.md` at session start, but a
 session that could rewrite it with the Edit tool could rule the *next*

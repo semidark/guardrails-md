@@ -1085,7 +1085,8 @@ describe("statusLine", () => {
     const { statusLine } = await loadCore()
     const line = statusLine({ enabled: false, health: ok })
     expect(line).toMatch(/OFF — you turned it off/)
-    expect(line).toMatch(/Shell commands and protected-file checks are inactive/)
+    expect(line).toMatch(/commands run unjudged and protected-file checks are inactive/)
+    expect(line).toMatch(/the human owns what happens while it is off/)
     expect(line).not.toMatch(/PAUSED/)
   })
 
@@ -1093,7 +1094,9 @@ describe("statusLine", () => {
     const { statusLine } = await loadCore()
     const line = statusLine({ enabled: true, health: disabled })
     expect(line).toMatch(/disabled \(SYSTEMONE_GATE=off\)/)
+    expect(line).toMatch(/The human disabled all enforcement for this process/)
     expect(line).toMatch(/protected-file checks are inactive/)
+    expect(line).toMatch(/the human owns what happens while it is off/)
     expect(line).not.toMatch(/stay blocked/)
   })
 

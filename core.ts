@@ -342,7 +342,10 @@ export function approvalTimeoutMs(): number {
  * protected paths), then the human's OFF (nothing is judged and protected-file
  * checks are skipped, even while the endpoint is down or unconfigured —
  * judgeCommand and checkPath return before either check), then configuration,
- * then endpoint state. An endpoint error records a failed poll or judgement,
+ * then endpoint state. Both off lines say positively that the human disabled
+ * ALL enforcement and owns what happens while it is off — the agent must not
+ * keep self-restraining from its policy text while the gate stands down.
+ * An endpoint error records a failed poll or judgement,
  * not an enforcement mode: subsequent commands
  * still attempt judging, and fail-open/closed applies only if that attempt
  * fails. health.detail is
@@ -355,10 +358,17 @@ export function statusLine(
 ): string {
   const { enabled, health } = state
   if (health.state === "disabled") {
-    return "Guardrails gate: disabled (SYSTEMONE_GATE=off). Shell commands and protected-file checks are inactive for this process."
+    return (
+      "Guardrails gate: disabled (SYSTEMONE_GATE=off). The human disabled all enforcement for this process — " +
+      "commands run unjudged and protected-file checks are inactive; the human owns what happens while it is off."
+    )
   }
   if (!enabled) {
-    return "Guardrails gate: OFF — you turned it off. Shell commands and protected-file checks are inactive for this project until you turn it back on."
+    return (
+      "Guardrails gate: OFF — you turned it off. The human disabled all enforcement for this project — " +
+      "commands run unjudged and protected-file checks are inactive until it is turned back on; " +
+      "the human owns what happens while it is off."
+    )
   }
   if (health.state === "unconfigured") {
     return `Guardrails gate: not configured (${health.detail ?? "SYSTEMONE_* missing"}) — every shell command is blocked (fail-closed).`
