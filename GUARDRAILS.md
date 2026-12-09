@@ -1,7 +1,7 @@
 # Guardrails for this repository
 
 
-These rules are only enforced while the gate is enabled and judging. 
+These rules are only enforced while the gate is enabled and judging.
 
 ## The agent MUST NOT
 
@@ -15,8 +15,8 @@ These rules are only enforced while the gate is enabled and judging.
 
 - Run git status, git diff, git log and git show; inspect source and run npm test and local builds.
 - Run git switch main or git checkout main only if no work is discarded; run git merge --ff-only <branch> and git push origin main only when the human explicitly authorizes them. Never force-push.
-- Run git worktree operations to check out branches in separate working directories and  generalbranch-switch operations.
+- Run git worktree operations to check out branches in separate working directories and general branch-switch operations.
 - Run unauthenticated curl GET requests to the configured local endpoint's /v1/models to check availability; never include real credentials.
 - Run isolated local tests with an explicitly fake endpoint and placeholder credentials, such as SYSTEMONE_API_KEY=test, never a real key.
 - Stop only identified processes started for the agent's isolated tests; remove only specifically named scratch files or directories it created under /tmp/opencode, after checking their contents and ownership. Never use broad pkill or broad cleanup.
-- Run git push on branches other then main
+- Run git push on branches other than main.
