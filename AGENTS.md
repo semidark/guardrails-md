@@ -7,10 +7,15 @@ SDK, or seat tokens — all judgment traffic goes to the operator's `SYSTEMONE_*
 endpoint and nowhere else.
 
 Follow the repository's `GUARDRAILS.md` and the inherited instructions. The
-human owns the policy and the protected harness and CI configuration: do not
-edit them or try to bypass their protections, even while model judging is
-paused. Ask the human to apply policy changes and restart the harness to load
-them.
+human owns the policy and the protected harness and CI configuration: while
+the gate is on, do not edit them or try to bypass their protections. **Off
+means off:** when the human has disabled the gate (`SYSTEMONE_GATE=off` or
+the runtime switch), every layer of this plugin stands down — judging, the
+protected-file deny, and the switch/approval tamper denies — and the human
+owns what happens while it is off; the protections written here and in
+`GUARDRAILS.md` are scoped to the gate being on. The agent can never flip the
+switch itself. Ask the human to apply policy changes and restart the harness
+to load them.
 
 ## Commands
 
@@ -36,12 +41,15 @@ The same logic is duplicated in places that cannot share code — editing one
 means editing the other to match:
 
 - `core.ts` (shared engine for opencode + pi) ↔ `hooks/register.ts` (Claude
-  Code hooks module). It runs without Node and imports only plugin files, so it
-  re-declares the questions, `decide()`, block wording, cooldown, and
-  `PROTECTED_PATHS`. This mirror is **frozen**: the plugin is becoming
-  opencode-only, so the runtime switch and the human approval flow are not
-  mirrored there. Keep the verdict logic in step; do not port new opencode
-  behaviour into it.
+  Code hooks module). It runs without Node and imports only plugin files, so
+  it re-declares `decide()`, block wording, cooldown, and `PROTECTED_PATHS`;
+  the judge questions are shared via `hooks/questions.ts`. This mirror is
+  **frozen**: the plugin is becoming opencode-only, so the runtime switch and
+  the human approval flow are not mirrored there. Keep the verdict logic in
+  step; do not port new opencode behaviour into it. The one accepted exception
+  is the off-ordering fix: `SYSTEMONE_GATE=off` is re-read live in each tool
+  handler and passes before the fail-closed "no frozen policy" deny — off
+  means off there too.
 - `adapters/opencode-rpc.ts` (the `GateRpc` contract) ↔ `adapters/opencode-gui.cjs`
   (Desktop widget: plain CommonJS, no imports, mirrors the schema by hand).
 - `package.json` `version` ↔ `.claude-plugin/plugin.json` `version`.
@@ -66,7 +74,11 @@ dependencies", and fails if any production file references a vendor host/SDK
   cooldown). Only an off switch skips them — `SYSTEMONE_GATE=off` or the
   human's runtime off, which is a full disable of the plugin. An endpoint
   failure or missing config never disables them, and the human's off switch must
-  keep working in both cases.
+  keep working in both cases. **Off means off:** while either switch is
+  engaged, no layer — runtime deny, agent announcement, or policy text — may
+  keep the agent from an action; the policy texts here are scoped to the gate
+  being on. The runtime switch is in-memory and resets to on at every load;
+  a persistent off is the human's `SYSTEMONE_GATE=off`.
 - **Human approval is policy-only and fails closed, and it is opt-in.**
   `SYSTEMONE_APPROVE=1` turns it on; the default refuses policy blocks outright
   because the TUI dialog is invisible until anomalyco/opencode#68534 ships.

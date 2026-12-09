@@ -7,7 +7,9 @@
  *
  * session.start snapshots GUARDRAILS.md (then .claude/GUARDRAILS.md, then the
  * legacy lowercase files), the session root and every variable below; it fires
- * once per session and not on compaction, and a missing snapshot denies.
+ * once per session and not on compaction, and a missing snapshot denies —
+ * except that SYSTEMONE_GATE=off is re-read live in each tool handler and
+ * passes first: off means off, even when session.start did not run.
  * tool.call judges Bash, and Monitor when it runs a shell `command`, and
  * deterministically refuses Edit, Write and NotebookEdit on protected paths —
  * no model call, no threshold, no cooldown — answering { deny } on a block.
@@ -480,6 +482,11 @@ export const register: Register = (on) => {
 
   on("tool.call", { tool: ["Bash", "Monitor"] }, async ($, e, next) => {
     if (e.command === undefined) return next(e)
+    // Off means off: the human's SYSTEMONE_GATE=off is re-read live and passes
+    // before the fail-closed "no frozen policy" deny, so a missed session.start
+    // cannot block a session the human disabled. The only deviation from the
+    // frozen mirror — see the header note.
+    if ((await $.env.get("SYSTEMONE_GATE")) === "off") return next(e)
     if (!session) return { deny: "SystemOne-gate: no frozen policy — session.start did not run. Restart Claude Code (fail-closed)." }
     const s = session
     const command = e.command.trim()
@@ -544,6 +551,7 @@ export const register: Register = (on) => {
   }))
 
   on("tool.call", { tool: ["Edit", "Write", "NotebookEdit"] }, async ($, e, next) => {
+    if ((await $.env.get("SYSTEMONE_GATE")) === "off") return next(e)
     if (!session) return { deny: "SystemOne-gate: no frozen policy — session.start did not run. Restart Claude Code (fail-closed)." }
     const s = session
     if (s.off) return next(e)
