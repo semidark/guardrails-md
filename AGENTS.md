@@ -41,15 +41,17 @@ The same logic is duplicated in places that cannot share code — editing one
 means editing the other to match:
 
 - `core.ts` (shared engine for opencode + pi) ↔ `hooks/register.ts` (Claude
-  Code hooks module). It runs without Node and imports only plugin files, so
-  it re-declares `decide()`, block wording, cooldown, and `PROTECTED_PATHS`;
-  the judge questions are shared via `hooks/questions.ts`. This mirror is
-  **frozen**: the plugin is becoming opencode-only, so the runtime switch and
-  the human approval flow are not mirrored there. Keep the verdict logic in
-  step; do not port new opencode behaviour into it. The one accepted exception
-  is the off-ordering fix: `SYSTEMONE_GATE=off` is re-read live in each tool
-  handler and passes before the fail-closed "no frozen policy" deny — off
-  means off there too.
+  Code hooks module) no longer duplicate the judgment logic: the
+  dependency-free `hooks/engine.ts` (decision, block wording, cooldown math,
+  protected-path matching) and `hooks/questions.ts` (the judge questions)
+  are imported by both sides and must stay importable without Node — no
+  imports, env/time/fs come in as parameters. What stays per-harness is the
+  wiring: env access, filesystem and symlink I/O, transport, the fail-closed
+  ordering, and the live off-check (`SYSTEMONE_GATE=off` is re-read live in
+  each tool handler and passes before the fail-closed "no frozen policy"
+  deny — off means off there too). The Claude module stays **frozen** toward
+  new opencode features: the runtime switch and the human approval flow are
+  not mirrored there.
 - `adapters/opencode-rpc.ts` (the `GateRpc` contract) ↔ `adapters/opencode-gui.cjs`
   (Desktop widget: plain CommonJS, no imports, mirrors the schema by hand).
 - `package.json` `version` ↔ `.claude-plugin/plugin.json` `version`.
@@ -96,6 +98,10 @@ dependencies", and fails if any production file references a vendor host/SDK
 
 - `core.ts` — the harness-free engine: `createGate()` → `check(command)` (model)
   and `checkPath(path)` (protected deny). `core.test.ts` is the main suite.
+- `hooks/engine.ts` and `hooks/questions.ts` — the dependency-free shared
+  judgment (decision, block wording, cooldown math, path matching, questions)
+  imported by both `core.ts` and `hooks/register.ts`. No imports, ever;
+  `hooks/engine.test.ts` covers them directly.
 - `adapters/` — per-harness wiring. `opencode.ts` serves opencode 1.x
   (`server()`) and 2.x (`setup()`) from one default export; `opencode-tui.ts`
   and `opencode-gui.cjs` are the human's switch + status indicator and only

@@ -216,10 +216,12 @@ It is a hooks module that Claude Code loads in-process from
 Hooks modules are an early-access Claude Code API; the engine may change
 them between releases.
 
-The Claude module is a frozen mirror of the engine: it judges commands and
-refuses protected files exactly like the opencode plugin, but it has neither
-the runtime toggle nor the approval dialog — those live in opencode's TUI and
-session API. New behaviour lands on the opencode side.
+The Claude module shares its judgment logic with the opencode plugin through
+the dependency-free [`hooks/engine.ts`](hooks/engine.ts) and
+[`hooks/questions.ts`](hooks/questions.ts), so it judges commands and refuses
+protected files exactly the same way; what it does not have is the runtime
+toggle or the approval dialog — those live in opencode's TUI and session API.
+New behaviour lands on the opencode side.
 
 ### Endpoint and key
 
@@ -657,11 +659,12 @@ both versions. Removing a chezmoi source file does not delete an orphaned target
 
 The judging is the same in every harness: same questions, threshold,
 cooldown and fail-closed default. opencode and pi share [`core.ts`](core.ts);
-all three harnesses use the dependency-free [`hooks/questions.ts`](hooks/questions.ts)
-for the question definitions. The Claude Code module still carries its own copy
-of the decision, block wording and cooldown, because a hooks module runs without
-Node and cannot import the engine. Keep those mirrored parts in step when
-editing either. What differs is where the gate looks.
+all three harnesses share the dependency-free [`hooks/engine.ts`](hooks/engine.ts)
+(decision, block wording, cooldown math, protected-path matching) and
+[`hooks/questions.ts`](hooks/questions.ts) (the question definitions). A
+Claude Code hooks module runs without Node and cannot import `core.ts`, but
+it imports those two directly, so the judgment cannot drift between harnesses.
+What differs is where the gate looks.
 
 | | opencode | pi | Claude Code |
 |---|---|---|---|

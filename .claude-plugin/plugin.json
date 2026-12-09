@@ -1,6 +1,6 @@
 {
   "name": "guardrails-md",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "GUARDRAILS.md gate: a self-hosted System One decision model judges every Bash command before it runs — destructive / credentials / GUARDRAILS.md policy. No vendor defaults: all traffic goes to your own endpoint.",
   "author": {
     "name": "semidark"
