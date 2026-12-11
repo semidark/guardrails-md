@@ -22,7 +22,12 @@
  * no judging and no protected-path checks — and it works even when the endpoint
  * is down or the configuration is broken, because the human must always have a
  * way out. It starts on and resets to on whenever the plugin loads; a permanent
- * off is the human's SYSTEMONE_GATE=off. The agent cannot reach either.
+ * off is the human's SYSTEMONE_GATE=off. The agent cannot reach either. The
+ * switch also answers `/guardrails` in every client: the command is registered
+ * server-side, so the TUI, Desktop and the mobile app all list it, and its
+ * result message — always a thrown one, the only channel every client shows —
+ * reports what happened. Turning off takes two runs: `off` explains what is at
+ * stake, `off confirm` carries it out.
  *
  * Health (2.x only): the gate reports whether it can actually reach the
  * endpoint — ok, error, unconfigured, or disabled — and the UIs only mirror
@@ -144,6 +149,21 @@ function tamperBlock(command: string): Block {
       detail +
       `  ${command.slice(0, 200)}`,
   }
+}
+
+// Same words as parseSwitchArgument() in adapters/opencode-tui.ts, plus the
+// trailing "confirm" the server command needs: it has no dialog to ask in, so
+// disabling takes a second run that says so.
+export function parseGateCommand(input: string): { action: boolean | "toggle" | "check"; confirmed: boolean } | undefined {
+  const words = input.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  const confirmed = words.length === 2 && words[1] === "confirm"
+  if (words.length > 2 || (words.length === 2 && !confirmed)) return undefined
+  const word = words[0] ?? ""
+  if (word === "") return { action: "toggle", confirmed }
+  if (["on", "enable", "enabled"].includes(word)) return { action: true, confirmed }
+  if (["off", "disable", "disabled"].includes(word)) return { action: false, confirmed }
+  if (["check", "probe", "health"].includes(word)) return { action: "check", confirmed }
+  return undefined
 }
 
 // `approve` puts a policy-only block in front of the human and resolves to null
@@ -502,6 +522,48 @@ export default {
     if (canAnnounce) {
       await session!.hook!("prompt", async (event) => {
         await waitForSync(event.sessionID)
+      })
+    }
+
+    // --- human switch in every client ------------------------------------------
+    // A server-registered command reaches the / menu of every client — the TUI,
+    // Desktop, and the mobile app, which renders no GUI plugin bundles. The
+    // thrown message is the answer channel: it is what the client shows the
+    // human (the same route the compaction plugin uses for its usage errors),
+    // so even good news travels as a throw.
+    async function gateAnswer(input: string): Promise<string> {
+      const wanted = parseGateCommand(input)
+      if (!wanted) return "Usage: /guardrails [on|off|check]. Turning off asks first: run it again ending in 'confirm'."
+      if (wanted.action === "check") {
+        await gate.probe()
+        const current = await publish()
+        return current.health.state === "error"
+          ? `Endpoint still down: ${current.health.detail ?? "endpoint unreachable"}`
+          : "The endpoint answers."
+      }
+      const current = state()
+      if (current.health.state === "disabled") return "SYSTEMONE_GATE=off — the gate is inactive for this process, so there is nothing to switch."
+      const target = wanted.action === "toggle" ? !current.enabled : wanted.action
+      if (!target && !wanted.confirmed) return "Off disables judging and protected-file checks for this project. Run /guardrails off confirm to make it official."
+      gate.setEnabled(target)
+      const next = await publish()
+      return next.enabled
+        ? "Gate on — shell commands are judged again."
+        : "Gate off — nothing is judged and protected files are not checked."
+    }
+
+    const commandDomain = (ctx as {
+      command?: { transform?: (cb: (editor: { add: (def: unknown) => void }) => unknown) => unknown }
+    }).command
+    if (typeof commandDomain?.transform === "function") {
+      await commandDomain.transform((editor) => {
+        editor.add({
+          name: "guardrails",
+          description: "Show or change the guardrails gate for this project",
+          execute: async (invocation: { prompt?: { text?: unknown } }) => {
+            throw new Error(await gateAnswer(String(invocation?.prompt?.text ?? "")))
+          },
+        })
       })
     }
 

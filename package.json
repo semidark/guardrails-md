@@ -1,6 +1,6 @@
 {
   "name": "guardrails-md",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "GUARDRAILS.md gate for opencode, pi and Claude Code (hooks module): a self-hosted System One decision model judges every bash command before it runs — destructive / credentials / GUARDRAILS.md policy. No vendor defaults: all traffic goes to your own endpoint.",
   "type": "module",
   "exports": {

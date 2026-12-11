@@ -257,6 +257,13 @@ refuse:
   (`adapters/opencode-gui.cjs`), with the same confirmation before disabling.
   The Desktop extension API is experimental, so check the indicator after an
   OpenCode update.
+- Every client lists `/guardrails` — the command is registered server-side, so
+  the TUI, OpenCode Desktop, and the mobile app all show it in their `/` menu.
+  Where there is no confirm dialog (the mobile app), turning off takes two
+  runs: `/guardrails off` answers with what is at stake and
+  `/guardrails off confirm` carries it out. On clients that do not display a
+  command's answer (the mobile app shows a generic HTTP 500 for every result —
+  see anomalyco/opencode#66993), type `/guardrails off confirm` directly.
 - **Off means off.** Off is a full disable of this plugin: nothing is judged
   and protected files (`GUARDRAILS.md`, `opencode.jsonc`, `.opencode/`, etc.)
   are no longer refused either — and the agent is told exactly that in its

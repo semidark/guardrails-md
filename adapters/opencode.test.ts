@@ -383,6 +383,136 @@ describe("opencode 2 adapter: runtime switch", () => {
   })
 })
 
+type CommandDefinition = {
+  name: string
+  description?: string
+  execute: (invocation: { sessionID?: string; prompt?: { text?: string } }) => Promise<void>
+}
+
+async function setupV2WithCommand() {
+  const mod = await import("./opencode.ts")
+  const toolHook = vi.fn().mockResolvedValue({ dispose: async () => {} })
+  const emit = vi.fn().mockResolvedValue(undefined)
+  const register = vi.fn().mockResolvedValue({ events: { emit }, dispose: async () => {} })
+  let definition: CommandDefinition | undefined
+  await mod.default.setup({
+    location: { directory: dir },
+    tool: { hook: toolHook },
+    rpc: { register },
+    command: {
+      transform: async (cb: (editor: { add: (def: CommandDefinition) => void }) => void) => {
+        cb({ add: (def) => { definition = def } })
+      },
+    },
+  } as never)
+  return { definition: definition!, emit, handlers: register.mock.calls[0][1] as Handlers }
+}
+
+// Every answer reaches the human as the thrown result message — including
+// good news — because that is the channel every client shows.
+const runCommand = (definition: CommandDefinition, text?: string) =>
+  definition.execute({ sessionID: "s1", prompt: { text } })
+
+describe("opencode 2 adapter: /guardrails server command", () => {
+  it("Given opencode 2 with the command API, When setup runs, Then a guardrails command is registered", async () => {
+    const { definition } = await setupV2WithCommand()
+    expect(definition.name).toBe("guardrails")
+    expect(definition.description).toMatch(/guardrails gate/i)
+  })
+
+  it("Given the gate is on, When the command runs bare, Then the toggle off still asks for the confirm run", async () => {
+    const { definition, handlers } = await setupV2WithCommand()
+    await expect(runCommand(definition)).rejects.toThrow(/Run \/guardrails off confirm/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given the gate is off, When the command runs bare, Then it toggles on without asking", async () => {
+    const { definition, handlers, emit } = await setupV2WithCommand()
+    await handlers.setEnabled({ enabled: false })
+    await expect(runCommand(definition)).rejects.toThrow(/Gate on — shell commands are judged again/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+    expect(emit).toHaveBeenCalledWith("changed", {
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given the gate is on, When off runs without confirm, Then nothing changes and the second run is asked for", async () => {
+    const { definition, handlers } = await setupV2WithCommand()
+    await expect(runCommand(definition, "off")).rejects.toThrow(/Run \/guardrails off confirm/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given off confirm, When it runs, Then the gate goes off", async () => {
+    const { definition, handlers } = await setupV2WithCommand()
+    await expect(runCommand(definition, "off confirm")).rejects.toThrow(/Gate off/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: false,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given the gate is off, When on runs, Then judging resumes", async () => {
+    const { definition, handlers } = await setupV2WithCommand()
+    await handlers.setEnabled({ enabled: false })
+    await expect(runCommand(definition, "on")).rejects.toThrow(/Gate on — shell commands are judged again/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given check with a living endpoint, When it runs, Then one probe runs and the answer is reported", async () => {
+    const { definition } = await setupV2WithCommand()
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ data: [{ id: "test-model" }] }), { status: 200 }))
+    await expect(runCommand(definition, "check")).rejects.toThrow(/The endpoint answers\./)
+    expect(livenessCalls()).toHaveLength(1)
+  })
+
+  it("Given check with a dead endpoint, When it runs, Then the refusal names the fault", async () => {
+    const { definition } = await setupV2WithCommand()
+    fetchMock.mockRejectedValue(new Error("fetch failed"))
+    await expect(runCommand(definition, "check")).rejects.toThrow(/Endpoint still down: endpoint unreachable/)
+  })
+
+  it("Given SYSTEMONE_GATE=off, When the command runs, Then it says there is nothing to switch", async () => {
+    vi.stubEnv("SYSTEMONE_GATE", "off")
+    const { definition, handlers } = await setupV2WithCommand()
+    await expect(runCommand(definition, "off confirm")).rejects.toThrow(/SYSTEMONE_GATE=off[\s\S]*nothing to switch/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "disabled" }),
+    })
+  })
+
+  it.each(["bogus", "off now", "on off", "off confirm please"])("Given the argument %j, When the command runs, Then it shows usage", async (text) => {
+    const { definition, handlers } = await setupV2WithCommand()
+    await expect(runCommand(definition, text)).rejects.toThrow(/Usage: \/guardrails/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: true,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+
+  it("Given the word variants, When disable confirm runs, Then it behaves like off confirm", async () => {
+    const { definition, handlers } = await setupV2WithCommand()
+    await expect(runCommand(definition, "disable confirm")).rejects.toThrow(/Gate off/)
+    await expect(handlers.status()).resolves.toEqual({
+      enabled: false,
+      health: expect.objectContaining({ state: "ok" }),
+    })
+  })
+})
+
 function livenessCalls() {
   return fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/v1/models"))
 }
