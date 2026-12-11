@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import plugin, { indicatorFor, parseSwitchArgument, type GateView } from "./opencode-tui.ts"
 import { GateRpc } from "./opencode-rpc.ts"
 
-type Command = { id: string; title: string; palette: boolean; slash: { name: string }; run: (input?: string) => Promise<void> }
+type Command = { id: string; title: string; palette: boolean; slash?: { name: string }; run: (input?: string) => Promise<void> }
 type Layer = () => { commands: Command[] }
 
 const LOCATION = { directory: "/work/project" }
@@ -101,13 +101,13 @@ describe("parseSwitchArgument", () => {
 })
 
 describe("opencode TUI switch", () => {
-  it("Given the TUI loads, When the command layer is read, Then /guardrails is a palette and slash command", async () => {
+  it("Given the TUI loads, When the command layer is read, Then the toggle is palette-only — the slash entry comes from the server command", async () => {
     const fake = fakeContext()
     await load(fake)
     const command = fake.command()
     expect(command.id).toBe("guardrails-md.toggle")
     expect(command.palette).toBe(true)
-    expect(command.slash.name).toBe("guardrails")
+    expect(command.slash).toBeUndefined()
     expect(fake.rpc).toHaveBeenCalledWith(GateRpc)
     expect(fake.status).toHaveBeenCalledWith({}, { location: LOCATION })
     expect(fake.context.ui.slot).toHaveBeenCalledWith(expect.objectContaining({ append: "prompt.footer.status" }))

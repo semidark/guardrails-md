@@ -2,10 +2,11 @@
  * guardrails-md TUI part (opencode 2): the human's switch for the gate, and the
  * always-visible answer to "is the decision model even reachable?".
  *
- * `/guardrails` (also in the command palette) toggles the gate for the current
- * project location; `/guardrails on` and `/guardrails off` set it, and
- * `/guardrails check` probes the endpoint without changing anything. Turning it
- * off asks for confirmation. Off is a full disable of this plugin — no judging
+ * The palette entry toggles the gate for the current project location. The
+ * `/guardrails` slash entry itself comes from the server part, which registers
+ * the same words as a server command so every client lists it — keeping a
+ * second local slash entry here would only double it. Turning the gate off
+ * asks for confirmation. Off is a full disable of this plugin — no judging
  * and no protected-file checks — and it works whatever the endpoint or the
  * configuration does: the human always has a way out. The prompt footer
  * carries the status:
@@ -239,7 +240,6 @@ export default {
                 : "Guardrails gate: turn on (currently OFF)",
           group: "Guardrails",
           palette: true,
-          slash: { name: "guardrails", arguments: true },
           run,
         },
       ],

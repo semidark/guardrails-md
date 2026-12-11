@@ -8,6 +8,10 @@
 // with no bundler and no import of the package's own modules — change
 // adapters/opencode-rpc.ts and change this too.
 //
+// The /guardrails slash command lives in the server part (adapters/opencode.ts)
+// as a ctx.command.transform registration: server commands reach every
+// client's / menu, GUI plugin bundles only reach clients that render them.
+//
 // Off is a full disable of this plugin — no judging, no protected-file checks —
 // and a click always offers it, even when the endpoint is down or the
 // configuration is broken: the human must always have a way out.
